@@ -39,9 +39,19 @@ http://:8080 {
 # Direct and quick-tunnel chains converge here. reverse_proxy performs no path
 # rewrite and supports WebSocket upgrades, so the configured UUID/path remain
 # unchanged. cloudflared supplies Host: t.go.mezd.ir for the quick-tunnel leg.
-{$DIRECT_HOST:go.mezd.ir}, {$TUNNEL_UPSTREAM_HOST:t.go.mezd.ir} {
+{$DIRECT_HOST:go.mezd.ir} {
 	@tunnel_health path /.well-known/mezd-tunnel-health
 	respond @tunnel_health "ok\n" 200
+
+	reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
+		header_up Host {host}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+{$TUNNEL_UPSTREAM_HOST:t.go.mezd.ir} {
+	@tunnel_health path /.well-known/mezd-tunnel-health
+	respond @tunnel_health "mezd-tunnel-upstream-ok\n" 200
 
 	reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
 		header_up Host {host}

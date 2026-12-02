@@ -71,15 +71,25 @@ pub async fn create_user(
         .execute(&mut *transaction)
         .await?;
     state.xray.sync_user(&user, &identity).await?;
-    transaction.commit().await?;
-    write_audit(
+    if let Err(error) = transaction.commit().await {
+        if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
+            tracing::error!(%compensation_error,user_id=%id,"upstream client compensation failed; incident recorded");
+            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
+                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+        }
+        return Err(AppError::Database(error));
+    }
+    if let Err(error) = write_audit(
         &state.pool,
         actor.user.id,
         "user.create",
         Some(id),
         json!({"username":username}),
     )
-    .await?;
+    .await
+    {
+        tracing::warn!(%error,"user created but audit insertion failed");
+    }
     Ok(Json(json!({"user":user.into_public()})))
 }
 
@@ -97,7 +107,16 @@ pub async fn update_user(
     if let Some(language) = &request.language {
         validate_language(language)?;
     }
-    let existing = ensure_regular_user(&state.pool, id).await?;
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+    let existing = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id=$1 AND role='user' FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(AppError::NotFound)?;
     let requested_expiry = request.expires_at.unwrap_or(existing.expires_at);
     let requested_enabled = request.enabled.unwrap_or(existing.enabled);
     if requested_enabled && requested_expiry <= Utc::now() {
@@ -109,18 +128,15 @@ pub async fn update_user(
     }
     let user = sqlx::query_as::<_, UserRecord>(
         "UPDATE users SET quota_bytes=COALESCE($2,quota_bytes),expires_at=COALESCE($3,expires_at),enabled=COALESCE($4,enabled),language=COALESCE($5,language) WHERE id=$1 AND role='user' RETURNING *"
-    ).bind(id).bind(request.quota_bytes).bind(request.expires_at).bind(request.enabled).bind(request.language).fetch_one(&state.pool).await?;
+    ).bind(id).bind(request.quota_bytes).bind(request.expires_at).bind(request.enabled).bind(request.language).fetch_one(&mut *transaction).await?;
     let identity = subscription::identity_for_user(&state.pool, id).await?;
     if let Err(error) = state.xray.sync_user(&user, &identity).await {
-        sqlx::query("UPDATE users SET quota_bytes=$2,expires_at=$3,enabled=$4,language=$5 WHERE id=$1")
-            .bind(id)
-            .bind(existing.quota_bytes)
-            .bind(existing.expires_at)
-            .bind(existing.enabled)
-            .bind(&existing.language)
-            .execute(&state.pool)
-            .await?;
+        let _ = state.xray.sync_user(&existing, &identity).await;
         return Err(error);
+    }
+    transaction.commit().await?;
+    if !user.enabled {
+        auth::revoke_user_sessions(&state.pool, id).await?;
     }
     write_audit(&state.pool, actor.user.id, "user.update", Some(id), json!({})).await?;
     Ok(Json(json!({"user":user.into_public()})))
@@ -136,10 +152,14 @@ pub async fn delete_user(
     let user = ensure_regular_user(&state.pool, id).await?;
     let identity = subscription::identity_for_user(&state.pool, id).await?;
     state.xray.delete_user(&user, &identity).await?;
-    sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
+    if let Err(error) = sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
         .bind(id)
         .execute(&state.pool)
-        .await?;
+        .await
+    {
+        let _ = state.xray.sync_user(&user, &identity).await;
+        return Err(AppError::Database(error));
+    }
     write_audit(&state.pool, actor.user.id, "user.delete", Some(id), json!({})).await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -185,17 +205,34 @@ pub async fn enable_user(
 async fn set_enabled(state: Arc<AppState>, id: Uuid, headers: HeaderMap, enabled: bool) -> AppResult<Json<Value>> {
     let actor = admin(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &actor)?;
-    let user = ensure_regular_user(&state.pool, id).await?;
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+    let user = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id=$1 AND role='user' FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(AppError::NotFound)?;
     if enabled && (user.is_expired() || user.remaining_bytes() == 0) {
         return Err(AppError::Conflict("user has expired or exhausted its quota".into()));
     }
     let identity = subscription::identity_for_user(&state.pool, id).await?;
     state.xray.set_enabled(&user, &identity, enabled).await?;
-    sqlx::query("UPDATE users SET enabled=$2 WHERE id=$1")
+    if let Err(error) = sqlx::query("UPDATE users SET enabled=$2 WHERE id=$1")
         .bind(id)
         .bind(enabled)
-        .execute(&state.pool)
-        .await?;
+        .execute(&mut *transaction)
+        .await
+    {
+        let _ = state.xray.set_enabled(&user, &identity, user.enabled).await;
+        return Err(AppError::Database(error));
+    }
+    transaction.commit().await?;
+    if !enabled {
+        auth::revoke_user_sessions(&state.pool, id).await?;
+    }
     write_audit(
         &state.pool,
         actor.user.id,
@@ -238,11 +275,11 @@ pub async fn reset_traffic(
 pub async fn overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> AppResult<Json<Value>> {
     admin(&state, &headers).await?;
     let counts = sqlx::query_as::<_, (i64,i64,i64,i64,Option<i64>)>(
-        "SELECT count(*),count(*) FILTER(WHERE enabled AND expires_at>now() AND (quota_bytes=0 OR used_bytes<quota_bytes)),count(*) FILTER(WHERE expires_at<=now()),count(*) FILTER(WHERE quota_bytes>0 AND used_bytes>=quota_bytes),sum(used_bytes)::bigint FROM users WHERE role='user'"
+        "SELECT count(*),count(*) FILTER(WHERE enabled AND expires_at>now() AND (quota_bytes=0 OR used_bytes<quota_bytes)),count(*) FILTER(WHERE expires_at<=now()),count(*) FILTER(WHERE expires_at>now() AND quota_bytes>0 AND used_bytes>=quota_bytes),sum(used_bytes)::bigint FROM users WHERE role='user'"
     ).fetch_one(&state.pool).await?;
     let active_tunnel = tunnel::active(&state.pool).await?;
     let checkpoint = sqlx::query_as::<_, (chrono::DateTime<Utc>, String)>(
-        "SELECT created_at,status FROM checkpoints ORDER BY created_at DESC LIMIT 1",
+        "SELECT created_at,status FROM checkpoints WHERE status='success' ORDER BY created_at DESC LIMIT 1",
     )
     .fetch_optional(&state.pool)
     .await?;

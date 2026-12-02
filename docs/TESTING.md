@@ -19,6 +19,16 @@
 - A 3x-ui last-client contract test verifies that a rejected sole-client deletion falls back to disabling the UUID, never leaving it enabled.
 - Release-binary boot against real PostgreSQL: migrations, bootstrap admin and exactly 1000 imported Tranco rows verified. Health endpoint passed. Admin and regular-user login, user creation and Direct config generation passed against a local 3x-ui HTTP contract fake.
 
+## Additional second-review verification
+
+- Advisory-locked enable/disable/update paths, migration locking, Telegram update idempotency and link invalidation were rechecked with the real PostgreSQL integration flow.
+- The assistant now has a hard all-tool deny policy, scrubbed child environment, bounded output, process concurrency limits and secret rejection before storage/provider calls.
+- Tunnel activation rejects redirects, requires the dedicated `mezd-tunnel-upstream-ok` body and leaves the active endpoint unchanged on replacement probe failure. Repeated failures retire the endpoint from subscriptions.
+- ShellCheck (`--severity=warning`), Compose validation, GPG round-trip encryption and all unit/integration tests pass after these changes.
+- The actual Caddy 2.8.4 binary validated `deploy/caddy/Caddyfile`, including the dedicated upstream health marker.
+- Notification delivery uses atomic `SKIP LOCKED` claims, retry delays and crash recovery; migration version 4 passed in the real integration database.
+- `node --check` passed for all terminal JavaScript after child-environment hardening.
+
 ## Not yet externally accepted
 
 The following require infrastructure/credentials and MUST NOT be marked as passed:

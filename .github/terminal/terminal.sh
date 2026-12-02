@@ -25,11 +25,13 @@ KEEP=3                                           # complete snapshots to keep (d
 CHUNK=1900M                                      # release assets are limited to 2 GiB
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
 SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the 6h cap
-UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
+UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-90}"          # per upload command; GitHub force-kills everything 5 min after Cancel
 CHECKPOINT_WARNING_SECONDS="${CHECKPOINT_WARNING_SECONDS:-600}"
 CONFIG_TUNNEL_ENABLED="${CONFIG_TUNNEL_ENABLED:-false}"
 CONFIG_TUNNEL_UPSTREAM="${CONFIG_TUNNEL_UPSTREAM:-https://t.go.mezd.ir}"
 CONFIG_TUNNEL_HOST_HEADER="${CONFIG_TUNNEL_HOST_HEADER:-t.go.mezd.ir}"
+CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.11.2}"
+CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256:-420c785222100e1e6bf9f692aca24ce0971d7918f642c52cf8ad8b6af5b41d2d}"
 LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
 # NOTE: ~/.9router (db, connect.env, runtime deps) and ~/.config/gh (hosts.yml, config.yml) are deliberately
@@ -39,8 +41,21 @@ case "$TERM_SLOTS" in ''|*[!0-9]*) TERM_SLOTS=6;; esac
 [ "$TERM_SLOTS" -ge 1 ] && [ "$TERM_SLOTS" -le 12 ] || TERM_SLOTS=6
 
 mkdir -p "$WORK"
-enc() { openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_PASSPHRASE "$@"; }
-dec() { enc -d "$@"; }
+STATE_ENCRYPTION="${STATE_ENCRYPTION:-gpg}"
+enc() {
+  if [ "$STATE_ENCRYPTION" = gpg ]; then
+    gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --compress-algo none 3< <(printf '%s' "$STATE_PASSPHRASE")
+  else
+    openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_PASSPHRASE
+  fi
+}
+dec() {
+  if [ "$STATE_ENCRYPTION" = gpg ]; then
+    gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --decrypt 3< <(printf '%s' "$STATE_PASSPHRASE")
+  else
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_PASSPHRASE
+  fi
+}
 log() { echo "[terminal] $*"; }
 # Secrets are often pasted with a trailing newline. `openssl passwd` (htpasswd) reads only the first
 # line while ttyd and curl keep the newline, so nginx and ttyd would disagree about the password and
@@ -55,8 +70,36 @@ notify() {  # optional Telegram message (keeps the URL out of public logs)
   curl -fsS -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
     --data-urlencode "chat_id=$TG_CHAT_ID" --data-urlencode "text=$1" >/dev/null || true
 }
-assets() { gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true; }
-fingerprint() { $SUDO find "$STATE_DIR" -type f -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
+assets() {
+  local output rc
+  if output=$(gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' 2>&1); then
+    printf '%s\n' "$output"
+    return 0
+  fi
+  rc=$?
+  if printf '%s' "$output" | grep -Eqi 'release.*not found|404'; then
+    return 0  # confirmed missing release = first run
+  fi
+  log "ERROR: could not query terminal-state release (rc=$rc): $output"
+  return "$rc"
+}
+fingerprint() { $SUDO find "$STATE_DIR" -type f -printf '%P\0%s\0%T@\0%C@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
+validate_archive() {
+  python3 - "$1" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], 'r:') as archive:
+    for member in archive.getmembers():
+        name = member.name
+        if name.startswith('/') or '..' in name.split('/'):
+            raise SystemExit('unsafe archive path: ' + name)
+        if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+            raise SystemExit('unsafe archive entry type: ' + name)
+        if member.issym() or member.islnk():
+            target = member.linkname
+            if target.startswith('/') or '..' in target.split('/'):
+                raise SystemExit('unsafe archive link: ' + name)
+PY
+}
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
 # The branch holds one parentless commit with the currently reachable URL; a frozen page polls
@@ -84,8 +127,9 @@ publish_live() {
 # ---------------------------------------------------------------- restore
 restore() {
   : "${STATE_PASSPHRASE:?}"; need zstd zstd
+  [ "$STATE_ENCRYPTION" != gpg ] || need gpg gpg
   $SUDO rm -f "$STATE_DIR.restored"; $SUDO mkdir -p "$STATE_DIR"
-  local stamps ts ok=0
+  local stamps ts ok=0 archive
   stamps=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort -rn)
   if [ -z "$stamps" ]; then
     log "restore: no snapshot found — this is a first run (nothing to restore)"
@@ -96,10 +140,14 @@ restore() {
       rm -rf "$WORK/dl"; mkdir -p "$WORK/dl"
       # download chunks + the .done manifest (holds sha256 sums), verify checksums BEFORE decrypting:
       # a damaged or half-uploaded snapshot is rejected here and we fall back to an older one.
+      archive="$WORK/restored-$ts.tar"
+      rm -f "$archive"
       if gh release download "$TAG" -R "$REPO" -D "$WORK/dl" --pattern "state-$ts.enc.*" \
          && gh release download "$TAG" -R "$REPO" -D "$WORK/dl" --pattern "state-$ts.done" \
          && ( cd "$WORK/dl" && sha256sum -c "state-$ts.done" ) \
-         && cat "$WORK"/dl/state-"$ts".enc.* | dec | zstd -d | $SUDO tar -x -C "$STATE_DIR"; then
+         && cat "$WORK"/dl/state-"$ts".enc.* | dec | zstd -d > "$archive" \
+         && validate_archive "$archive" \
+         && $SUDO tar -x -C "$STATE_DIR" -f "$archive"; then
         ok=1; log "RESTORE SUCCESS: snapshot $ts restored (sha256 verified)"; break
       fi
       log "restore: snapshot $ts failed — trying older"
@@ -123,10 +171,8 @@ src = sqlite3.connect(sys.argv[1], timeout=20); dst = sqlite3.connect(sys.argv[2
 src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
 PY
   then $SUDO chown "$(id -u):$(id -g)" "$dst"; return 0; fi
-  log "sqlite backup of $src failed or timed out: falling back to raw copy"
-  local e; $SUDO cp -a "$src" "$dst"
-  for e in -wal -shm; do [ -f "$src$e" ] && $SUDO cp -a "$src$e" "$dst$e" || true; done
-  $SUDO chown -R "$(id -u):$(id -g)" "$dst"* || true
+  log "sqlite backup of $src failed or timed out: refusing an inconsistent raw copy"
+  return 1
 }
 
 _save_locked() {
@@ -141,7 +187,7 @@ _save_locked() {
   local ex=(--exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='.save-now')
   for x in $STATE_EXCLUDES; do ex+=(--exclude="$x"); done
   # 1) everything except live SQLite files (tar exit 1 = a file changed while reading: acceptable)
-  $SUDO tar -C "$STATE_DIR" "${ex[@]}" -cf - . | tar -C "$snap" -xf - || [ $? -eq 1 ]
+  $SUDO tar -C "$STATE_DIR" "${ex[@]}" -cf - . | tar -C "$snap" -xf -
   # 2) SQLite files (opencode sessions) through the online-backup API
   while IFS= read -r -d '' db; do
     local rel="${db#"$STATE_DIR"/}"; mkdir -p "$snap/$(dirname "$rel")"
@@ -157,7 +203,7 @@ _save_locked() {
     gh release create "$TAG" -R "$REPO" --title "terminal state (encrypted)" \
       --notes "Auto-managed encrypted snapshots. Do not edit." --latest=false >/dev/null
   timeout --foreground "$UPLOAD_TIMEOUT" gh release upload "$TAG" -R "$REPO" --clobber "$out"/state-"$ts".enc.*
-  timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done"
+  timeout --foreground 45 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done"
   # 5) verify every uploaded asset really exists in the release before calling it a success
   have=$(assets)
   for a in "$out"/state-"$ts".*; do
@@ -172,7 +218,7 @@ _save_locked() {
     t=$(echo "$a" | sed -n 's/^state-\([0-9]\+\)\..*/\1/p')
     echo "$keep_ts" | grep -qx "$t" || timeout --foreground 30 gh release delete-asset "$TAG" "$a" -R "$REPO" -y || true
   done
-  nchunks=$(ls "$out"/state-"$ts".enc.* | wc -l | tr -d ' '); size=$(du -ch "$out"/state-"$ts".enc.* | tail -1 | cut -f1)
+  nchunks=$(find "$out" -maxdepth 1 -type f -name "state-$ts.enc.*" | wc -l | tr -d ' '); size=$(du -ch "$out"/state-"$ts".enc.* | tail -1 | cut -f1)
   rm -rf "$out" "$snap"
   log "SAVE SUCCESS: snapshot $ts uploaded and verified ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
 }
@@ -272,7 +318,7 @@ boot() {
     "$IMAGE" sleep infinity
   local sh='bash -lc'
   # Clipboard helpers first (the CLIs and tmux use them), together with tmux.
-  docker exec -u root -e DEBIAN_FRONTEND=noninteractive $CNAME $sh '
+  docker exec -u root -e DEBIAN_FRONTEND=noninteractive "$CNAME" "$sh" '
     missing=""
     for b in tmux xclip xsel wl-copy; do command -v "$b" >/dev/null || missing=1; done
     if [ -n "$missing" ]; then apt-get update -qq && apt-get install -y -qq tmux wl-clipboard xclip xsel; fi
@@ -283,7 +329,7 @@ boot() {
   # are version-checked against npm on every boot: a missing or stale install is upgraded.  Their
   # config/data dirs are bind-mounted from the state snapshot (see docker run above), so settings
   # and sign-ins survive a reboot and a fresh run of this action.
-  docker exec -u $CUSER $CNAME $sh '
+  docker exec -u $CUSER "$CNAME" "$sh" '
     ensure_latest() {
       bin=$1; pkg=$2; allow=$3
       have=$("$bin" --version 2>/dev/null | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)
@@ -328,7 +374,7 @@ boot() {
   fi
   # Claude Code + Codex CLIs, latest by default (pin with CLAUDE_CODE_VERSION / CODEX_VERSION repo
   # variables). A failed install is logged but never blocks boot; the terminal does not depend on them.
-  docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" $CNAME $sh '
+  docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" "$CNAME" "$sh" '
     install_cli() {
       bin=$1; pkg=$2; spec=$3; out=/tmp/$bin-install.log
       if ! npm install -g --allow-scripts="$pkg" "$spec" >"$out" 2>&1; then
@@ -346,7 +392,7 @@ boot() {
   # the state dir, so sign-in and settings survive restarts; the ~180 MB binary is left out of
   # snapshots (qoder/bin in STATE_EXCLUDES) and fetched again on boot.  The rc sentinel is removed
   # because ~/.bashrc and ~/.profile are recreated on every boot and need the PATH block re-added.
-  docker exec -u $CUSER -e QV="${QODER_VERSION:-latest}" $CNAME $sh '
+  docker exec -u $CUSER -e QV="${QODER_VERSION:-latest}" "$CNAME" "$sh" '
     out=/tmp/qoder-install.log; ok=0
     rm -f "$HOME/.qoder/entry/.rc-written-sentinel"
     if curl -fsSL https://qoder.com/install -o /tmp/qoder-install.sh >"$out" 2>&1; then
@@ -373,7 +419,7 @@ boot() {
     docker exec -u $CUSER $CNAME bash -c "cd /workspaces && git clone https://github.com/${CLONE}.git"
   fi
   # user hook: put `npm i -g ...`, `pip install ...`, `sudo apt-get install ...` in /persist/bootstrap.sh
-  docker exec -u $CUSER $CNAME $sh '[ -f /persist/bootstrap.sh ] && bash /persist/bootstrap.sh || true'
+  docker exec -u $CUSER "$CNAME" "$sh" '[ -f /persist/bootstrap.sh ] && bash /persist/bootstrap.sh || true'
 
   # Recreate only the tmux sessions that existed in the restored snapshot. A slot whose live
   # foreground process was opencode gets a fresh, idle TUI in the same cwd; every other slot
@@ -743,11 +789,12 @@ NGX
   fi
   # tunnel
   if ! command -v cloudflared >/dev/null; then
-    curl -fsSL -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+    curl -fsSL -o "$WORK/cf.deb" "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64.deb"
+    printf '%s  %s\n' "$CLOUDFLARED_SHA256" "$WORK/cf.deb" | sha256sum -c -
     $SUDO dpkg -i "$WORK/cf.deb" >/dev/null
   fi
   if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
-    nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" >"$WORK/cf.log" 2>&1 &
+    nohup env TUNNEL_TOKEN="$CF_TUNNEL_TOKEN" cloudflared tunnel --no-autoupdate run >"$WORK/cf.log" 2>&1 &
     log "named tunnel started (use your fixed hostname)"
     if [ "$client_ok" = 1 ] && [ -n "${CF_TUNNEL_URL:-}" ]; then
       publish_live "$CF_TUNNEL_URL" "$job" || log "warning: could not publish the live session pointer"
@@ -765,9 +812,12 @@ NGX
     if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
       notify "Terminal ready: ${url:-<URL not ready, see Actions log>}"
       log "terminal URL sent to Telegram (not printed here)"
+    elif [ -n "${TTYD_PASS:-}" ]; then
+      log "protected terminal URL: ${url:-<not ready, see cf.log>}"
+      echo "### Protected terminal: ${url:-pending}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
     else
-      log "terminal URL: ${url:-<not ready, see cf.log>}"
-      echo "### Terminal: ${url:-pending}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+      log "WARNING: terminal URL withheld because TTYD_PASS is not configured. Configure Telegram delivery or TTYD_PASS."
+      printf '%s\n\n' '### Terminal link withheld' 'The quick terminal URL is withheld because TTYD_PASS is not configured.' >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
     fi
   fi
   if [ "$CONFIG_TUNNEL_ENABLED" = true ]; then
@@ -782,36 +832,13 @@ NGX
 # proxied to the fixed t.go.mezd.ir upstream; the panel activates it only after its own probe.
 config_tunnel_supervisor() {
   [ "$CONFIG_TUNNEL_ENABLED" = true ] || return 0
-  local log="$WORK/config-tunnel.log" trigger="$STATE_DIR/workspaces/.config-tunnel-restart"
-  local pid="" url="" reported="" response=0
-  while true; do
-    rm -f "$trigger"; : > "$log"; reported=""
-    cloudflared tunnel --no-autoupdate --url "$CONFIG_TUNNEL_UPSTREAM" \
-      --http-host-header "$CONFIG_TUNNEL_HOST_HEADER" >"$log" 2>&1 & pid=$!
-    log "config tunnel supervisor started pid=$pid upstream=$CONFIG_TUNNEL_UPSTREAM"
-    while kill -0 "$pid" 2>/dev/null; do
-      if [ -e "$trigger" ]; then
-        log "config tunnel restart requested by guarded orchestrator"
-        kill -TERM "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-        break
-      fi
-      url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" 2>/dev/null | head -n 1 || true)
-      if [ -n "$url" ] && [ "$url" != "$reported" ] && [ -n "${PANEL_TUNNEL_INGEST_URL:-}" ] && [ -n "${TUNNEL_INGEST_SECRET:-}" ]; then
-        hostname=${url#https://}
-        if curl -fsS -m 30 -X POST "$PANEL_TUNNEL_INGEST_URL" \
-          -H "Authorization: Bearer $TUNNEL_INGEST_SECRET" -H 'Content-Type: application/json' \
-          --data "{\"quick_hostname\":\"$hostname\",\"action_run_id\":\"${GITHUB_RUN_ID:-}\"}" >/dev/null 2>&1; then
-          reported="$url"
-          notify "Mezd Tunnel active: $hostname -> $CONFIG_TUNNEL_HOST_HEADER (same UUIDs; update subscriptions)."
-          log "config tunnel endpoint accepted by panel: $hostname"
-        fi
-      fi
-      sleep 5
-    done
-    wait "$pid" 2>/dev/null || true
-    sleep 5
-  done
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  export TUNNEL_UPSTREAM_URL="$CONFIG_TUNNEL_UPSTREAM"
+  export TUNNEL_ORIGIN_HOST="$CONFIG_TUNNEL_HOST_HEADER"
+  export CONFIG_TUNNEL_RESTART_TRIGGER_PATH="$STATE_DIR/workspaces/.config-tunnel-restart"
+  export CONFIG_TUNNEL_STATE_DIR="$WORK/mezd-config-tunnel"
+  exec "$here/../../scripts/config-tunnel.sh" run
 }
 
 # ---------------------------------------------------------------- final / hold
@@ -839,6 +866,13 @@ final() {   # usage: final [fromhold]
   snapshot_sessions
   # Stop the desktop and remove its host firewall rules before the state archive is written.
   bash "$(dirname "${BASH_SOURCE[0]}")/desktop.sh" stop >/dev/null 2>&1 || true
+  local service pid
+  for service in files browser remote config-tunnel-supervisor; do
+    if [ -f "$WORK/$service.pid" ]; then
+      pid=$(cat "$WORK/$service.pid")
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
   timeout 30 docker stop -t 15 $CNAME >/dev/null 2>&1 || docker kill $CNAME >/dev/null 2>&1 || true
   if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"

@@ -17,6 +17,7 @@ export default function AiPage() {
   const { user } = useAuth();
   const { t, language } = useLanguage();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [conversationId, setConversationId] = useState<string>();
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -32,7 +33,8 @@ export default function AiPage() {
     setInput(''); setError(''); setLoading(true);
     setMessages((current) => [...current, { id: ++counter.current, role: 'user', text }]);
     try {
-      const response = await api.admin.chat(text, language);
+      const response = await api.admin.chat(text, language, conversationId);
+      if (response.conversation_id) setConversationId(response.conversation_id);
       setMessages((current) => [...current, { id: ++counter.current, role: 'assistant', text: response.message }]);
     } catch (reason) { setError(errorMessage(reason)); } finally { setLoading(false); }
   };
@@ -40,7 +42,7 @@ export default function AiPage() {
   return <div className="page ai-page">
     <PageHeader eyebrow={t('ai.eyebrow')} title={t('ai.title')} subtitle={t('ai.subtitle')}/>
     <Card className="ai-chat-card">
-      <div className="ai-chat-top"><div><span className="ai-avatar"><Icon name="spark"/></span><div><strong>Mezd AI</strong><span><i/>Read-only assistant</span></div></div><Badge tone="purple" dot={false}>READ ONLY</Badge></div>
+      <div className="ai-chat-top"><div><span className="ai-avatar"><Icon name="spark"/></span><div><strong>Mezd AI</strong><span><i/>{t('ai.readOnly')}</span></div></div><Badge tone="purple" dot={false}>{t('ai.readOnlyBadge')}</Badge></div>
       <div className="chat-messages" aria-live="polite">
         {messages.length === 0 && <div className="chat-welcome"><span className="welcome-ai"><Brand compact/></span><h2>{t('ai.welcome')}</h2><p>{t('ai.welcomeText')}</p><div className="suggestions">{[t('ai.suggestion1'), t('ai.suggestion2'), t('ai.suggestion3')].map((suggestion) => <button key={suggestion} onClick={() => send(undefined, suggestion)}><Icon name="spark" size={15}/>{suggestion}<Icon name="arrow" size={15}/></button>)}</div></div>}
         {messages.map((message) => <div className={`chat-message ${message.role}`} key={message.id}><span className={`message-avatar ${message.role}`}>{message.role === 'assistant' ? <Icon name="spark" size={17}/> : user?.username.slice(0, 1).toUpperCase()}</span><div className="message-body"><div className="message-bubble">{message.text}</div></div></div>)}

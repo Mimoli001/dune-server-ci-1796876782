@@ -30,7 +30,7 @@ fi
 
 # shellcheck source=checkpoint-common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/checkpoint-common.sh"
-require_commands docker gpg tar sha256sum mktemp stat date basename grep wc
+require_commands docker gpg tar sha256sum mktemp stat date basename grep wc python3
 require_passphrase_file
 [ -f "$COMPOSE_FILE" ] || die "Compose file not found: $COMPOSE_FILE"
 service_is_running postgres || die "The postgres service must be running"
@@ -58,6 +58,7 @@ cleanup() {
     fi
     rm -rf -- "$WORK_DIR"
     if [ "$rc" -eq 0 ]; then
+        record_checkpoint success "$(basename -- "$ARCHIVE")" production-restore "schema=$SCHEMA_VERSION"
         log "Restore completed. Check service health and run an application-level verification"
     fi
     exit "$rc"
@@ -94,6 +95,9 @@ done
 log "Verifying decrypted payload checksums"
 (cd "$PAYLOAD" && sha256sum -c SHA256SUMS)
 grep -qx 'format_version=1' "$PAYLOAD/metadata.txt" || die "Unsupported checkpoint format"
+SCHEMA_VERSION=$(sed -n 's/^schema_version=//p' "$PAYLOAD/metadata.txt" | tr -d '\r\n')
+[ -n "$SCHEMA_VERSION" ] || SCHEMA_VERSION=1
+[ "$SCHEMA_VERSION" -le 4 ] || die "Checkpoint schema $SCHEMA_VERSION is newer than this backend supports; upgrade before restoring"
 
 if [ "$ASSUME_YES" -ne 1 ]; then
     printf 'This permanently replaces the PostgreSQL and 3x-ui databases. Type RESTORE to continue: ' >&2

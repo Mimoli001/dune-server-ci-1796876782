@@ -24,7 +24,7 @@ fi
 
 # shellcheck source=checkpoint-common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/checkpoint-common.sh"
-require_commands docker gpg tar sha256sum mktemp stat date
+require_commands docker gpg tar sha256sum mktemp stat date python3
 require_passphrase_file
 [ -f "$COMPOSE_FILE" ] || die "Compose file not found: $COMPOSE_FILE"
 service_is_running postgres || die "The postgres service must be running"
@@ -51,7 +51,11 @@ cleanup() {
     if [ "$ARTIFACT_COMPLETE" -eq 1 ]; then
         log "Encrypted checkpoint created: $ARCHIVE"
         log "Encrypted-artifact checksum: $ARCHIVE.sha256"
-        [ "$rc" -eq 0 ] || log "Checkpoint is complete, but service restart needs attention"
+        if [ "$rc" -eq 0 ]; then
+            record_checkpoint success "$(basename -- "$ARCHIVE")" production "panel=$PANEL_VERSION schema=$SCHEMA_VERSION"
+        else
+            log "Checkpoint is complete, but service restart needs attention"
+        fi
     else
         rm -f -- "$ARCHIVE" "$ARCHIVE.sha256"
         log "Checkpoint failed; incomplete artifacts were removed"
@@ -66,6 +70,10 @@ XUI_IMAGE_REFERENCE=$(docker inspect --format '{{.Config.Image}}' "$XUI_CONTAINE
 XUI_IMAGE_ID=$(docker inspect --format '{{.Image}}' "$XUI_CONTAINER")
 POSTGRES_CONTAINER=$("${COMPOSE[@]}" ps -q postgres)
 POSTGRES_IMAGE_REFERENCE=$(docker inspect --format '{{.Config.Image}}' "$POSTGRES_CONTAINER")
+BACKEND_CONTAINER=$("${COMPOSE[@]}" ps -q backend)
+BACKEND_IMAGE_REFERENCE=$(docker inspect --format '{{.Config.Image}}' "$BACKEND_CONTAINER")
+PANEL_VERSION=$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/Cargo.toml")
+SCHEMA_VERSION=4
 
 stop_writers
 log "Dumping PostgreSQL in custom format"
@@ -73,8 +81,18 @@ log "Dumping PostgreSQL in custom format"
     'exec pg_dump --format=custom --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
     > "$PAYLOAD/postgres.dump"
 
-log "Copying the quiesced 3x-ui SQLite database"
-docker cp --quiet "$XUI_CONTAINER:/etc/x-ui/x-ui.db" "$PAYLOAD/x-ui.db"
+log "Creating a consistent 3x-ui SQLite backup through SQLite's backup API"
+docker cp --quiet "$XUI_CONTAINER:/etc/x-ui" "$WORK_DIR/xui-data"
+python3 - "$WORK_DIR/xui-data/x-ui.db" "$PAYLOAD/x-ui.db" <<'PY'
+import sqlite3
+import sys
+source_path, destination_path = sys.argv[1:]
+source = sqlite3.connect(source_path, timeout=30)
+destination = sqlite3.connect(destination_path)
+source.backup(destination, pages=4096, sleep=0.05)
+destination.close()
+source.close()
+PY
 chmod 0600 "$PAYLOAD/postgres.dump" "$PAYLOAD/x-ui.db"
 
 POSTGRES_DB_NAME=$("${COMPOSE[@]}" exec -T postgres sh -c 'printf %s "$POSTGRES_DB"')
@@ -90,6 +108,9 @@ postgres_image_reference=$POSTGRES_IMAGE_REFERENCE
 xui_database=x-ui.db
 xui_image_reference=$XUI_IMAGE_REFERENCE
 xui_image_id=$XUI_IMAGE_ID
+backend_image_reference=$BACKEND_IMAGE_REFERENCE
+panel_version=$PANEL_VERSION
+schema_version=$SCHEMA_VERSION
 encryption=gpg-symmetric-AES256
 METADATA
 chmod 0600 "$PAYLOAD/metadata.txt"

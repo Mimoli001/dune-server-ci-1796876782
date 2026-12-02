@@ -21,6 +21,7 @@ impl AppState {
             .user_agent("mezd-panel/0.1")
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(crate::AppError::Http)?;
         let telegram = TelegramClient::new(&config, http.clone());

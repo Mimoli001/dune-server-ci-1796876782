@@ -12,6 +12,6 @@
     { "action": "execute", "resource": "*", "effect": "deny" }
   ],
   "policies": [
-    { "action": "tool.use", "resource": "shell:*", "effect": "deny" }
+    { "action": "tool.use", "resource": "*", "effect": "deny" }
   ]
 }

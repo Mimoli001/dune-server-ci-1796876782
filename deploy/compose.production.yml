@@ -8,6 +8,9 @@ x-logging: &default-logging
 
 services:
   backend:
+    mem_limit: 768m
+    cpus: 0.75
+    pids_limit: 100
     build:
       context: ..
       dockerfile: Dockerfile
@@ -25,6 +28,7 @@ services:
       APP_BIND: 0.0.0.0:8080
       APP_PUBLIC_URL: ${APP_PUBLIC_URL:-https://panel.mezd.ir}
       APP_TRUST_PROXY: "true"
+      TRUSTED_PROXY_IPS: ${CADDY_CONTAINER_IP:-172.31.0.10}
       APP_SECURE_COOKIES: "true"
       DATABASE_URL_FILE: /run/secrets/database_url
       BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
@@ -39,7 +43,7 @@ services:
       DEFAULT_WS_PATH: ${DEFAULT_WS_PATH:-/ws}
       SUBSCRIPTION_TTL_SECONDS: ${SUBSCRIPTION_TTL_SECONDS:-300}
       TUNNEL_INGEST_SECRET_FILE: /run/secrets/tunnel_ingest_secret
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
       TELEGRAM_WEBHOOK_SECRET_FILE: /run/secrets/telegram_webhook_secret
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       CHECKPOINT_TRIGGER_PATH: /tmp/checkpoint-now
@@ -74,6 +78,10 @@ services:
         uid: "1000"
         gid: "1000"
         mode: 0440
+      - source: telegram_bot_token
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
     networks:
       - application
       - database
@@ -98,6 +106,9 @@ services:
     logging: *default-logging
 
   frontend:
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 50
     build:
       context: ../web
       dockerfile: Dockerfile
@@ -120,6 +131,9 @@ services:
     logging: *default-logging
 
   postgres:
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 100
     image: postgres:16.6-alpine
     restart: unless-stopped
     environment:
@@ -145,6 +159,9 @@ services:
     logging: *default-logging
 
   3x-ui:
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 150
     image: ghcr.io/mhsanaei/3x-ui:v2.6.5@sha256:a5da1fbc2627155caefdc7fbfe11e8f287f2188dba0e227e9d516dddef4702f7
     restart: unless-stopped
     environment:
@@ -172,6 +189,9 @@ services:
     logging: *default-logging
 
   caddy:
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 50
     image: caddy:2.8.4-alpine
     restart: unless-stopped
     depends_on:
@@ -193,7 +213,8 @@ services:
       - "${EDGE_BIND_ADDRESS:-0.0.0.0}:443:443"
       - "${EDGE_BIND_ADDRESS:-0.0.0.0}:443:443/udp"
     networks:
-      - application
+      application:
+        ipv4_address: ${CADDY_CONTAINER_IP:-172.31.0.10}
     cap_drop:
       - ALL
     cap_add:
@@ -211,6 +232,9 @@ services:
 networks:
   application:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${APP_SUBNET:-172.31.0.0/24}
   database:
     driver: bridge
     internal: true
@@ -238,3 +262,5 @@ secrets:
     file: ./secrets/tunnel_ingest_secret
   telegram_webhook_secret:
     file: ./secrets/telegram_webhook_secret
+  telegram_bot_token:
+    file: ./secrets/telegram_bot_token

@@ -1,7 +1,7 @@
 use crate::{config::AppConfig, AppError, AppResult};
 use serde_json::Value;
-use std::{process::Stdio, time::Duration};
-use tokio::process::Command;
+use std::{process::Stdio, sync::Arc, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore};
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/assistant_system.md");
 
@@ -12,6 +12,33 @@ pub struct AiService {
     enabled: bool,
     models: Vec<String>,
     timeout: Duration,
+    processes: Arc<Semaphore>,
+}
+
+pub fn validate_assistant_message(message: &str) -> AppResult<()> {
+    if message.trim().is_empty() || message.chars().count() > 8000 {
+        return Err(AppError::BadRequest("message must contain 1-8000 characters".into()));
+    }
+    let lower = message.to_ascii_lowercase();
+    let sensitive = [
+        "nvapi-",
+        "vless://",
+        "bearer ",
+        "password=",
+        "password:",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "-----begin",
+        "subscription_token=",
+    ];
+    if sensitive.iter().any(|pattern| lower.contains(pattern)) {
+        return Err(AppError::BadRequest(
+            "remove passwords, tokens, configuration links and other secrets before using the assistant".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl AiService {
@@ -20,6 +47,7 @@ impl AiService {
             enabled: config.ai_enabled,
             models: config.ai_models.clone(),
             timeout: config.ai_timeout,
+            processes: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -30,9 +58,7 @@ impl AiService {
         if self.models.is_empty() {
             return Err(AppError::Upstream("no AI models are configured".into()));
         }
-        if message.trim().is_empty() || message.len() > 8000 {
-            return Err(AppError::BadRequest("message must contain 1-8000 characters".into()));
-        }
+        validate_assistant_message(message)?;
         if !matches!(language, "en" | "fa") {
             return Err(AppError::BadRequest("unsupported assistant language".into()));
         }
@@ -61,7 +87,29 @@ impl AiService {
 
     async fn invoke(&self, model: &str, prompt: &str) -> AppResult<String> {
         let workdir = std::env::var("AI_WORKDIR").unwrap_or_else(|_| "ai-sandbox".to_owned());
-        let child = Command::new("opencode")
+        let mut command = Command::new("opencode");
+        command.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
+        let _permit = self
+            .processes
+            .acquire()
+            .await
+            .map_err(|_| AppError::Internal("assistant process limiter closed".into()))?;
+        let mut child = command
             .current_dir(workdir)
             .arg("run")
             .arg("--standalone")
@@ -74,18 +122,50 @@ impl AiService {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| AppError::Upstream(format!("could not start OpenCode: {error}")))?;
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| AppError::Upstream("OpenCode request timed out".into()))?
-            .map_err(|error| AppError::Upstream(format!("OpenCode process failed: {error}")))?;
-        if !output.status.success() {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::Internal("OpenCode stdout is unavailable".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AppError::Internal("OpenCode stderr is unavailable".into()))?;
+        let output = tokio::time::timeout(self.timeout, async move {
+            let (stdout, stderr) = tokio::join!(read_limited(stdout, 20_000), read_limited(stderr, 16_000));
+            let stdout = stdout?;
+            let stderr = stderr?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|error| AppError::Upstream(format!("OpenCode process failed: {error}")))?;
+            Ok::<_, AppError>((status, stdout, stderr))
+        })
+        .await
+        .map_err(|_| AppError::Upstream("OpenCode request timed out".into()))??;
+        if !output.0.success() {
             return Err(AppError::Upstream(format!(
                 "OpenCode provider failed: {}",
-                redact(&String::from_utf8_lossy(&output.stderr), 300)
+                redact(&String::from_utf8_lossy(&output.2), 300)
             )));
         }
-        String::from_utf8(output.stdout).map_err(|_| AppError::Upstream("OpenCode returned non-UTF8 output".into()))
+        String::from_utf8(output.1).map_err(|_| AppError::Upstream("OpenCode returned non-UTF8 output".into()))
     }
+}
+
+async fn read_limited<R>(reader: R, maximum: usize) -> AppResult<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    reader
+        .take((maximum + 1) as u64)
+        .read_to_end(&mut buffer)
+        .await
+        .map_err(|error| AppError::Upstream(format!("could not read OpenCode output: {error}")))?;
+    if buffer.len() > maximum {
+        return Err(AppError::Upstream("OpenCode output exceeded its safety limit".into()));
+    }
+    Ok(buffer)
 }
 
 fn redact(value: &str, maximum: usize) -> String {

@@ -92,7 +92,9 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     .bind(Utc::now() + Duration::days(365))
     .execute(&pool)
     .await?;
-    let app = api::router(state.clone());
+    let app = api::router(state.clone()).layer(axum::Extension(axum::extract::ConnectInfo(
+        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+    )));
 
     let login = request(
         "POST",

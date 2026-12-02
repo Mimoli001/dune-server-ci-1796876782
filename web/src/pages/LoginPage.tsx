@@ -16,6 +16,7 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
+  const successMessage = (location.state as { message?: string } | null)?.message;
 
   if (user) return <Navigate to={user.role === 'admin' ? '/admin' : '/'} replace/>;
 
@@ -55,9 +56,10 @@ export default function LoginPage() {
           <div className="login-mobile-brand"><Brand/></div>
           <p className="eyebrow">MEZD PANEL</p><h2>{t('login.welcome')}</h2><p className="login-subtitle">{t('login.subtitle')}</p>
           <form onSubmit={submit} className="login-form">
+            {successMessage && <Notice tone="success">{successMessage}</Notice>}
             {error && <Notice tone="error">{error}</Notice>}
-            <FormField label={t('login.username')} htmlFor="username" required><Input id="username" name="username" value={username} onChange={(event) => setUsername(event.target.value)} placeholder={t('login.usernamePlaceholder')} autoComplete="username" autoFocus required maxLength={128}/></FormField>
-            <FormField label={t('login.password')} htmlFor="password" required><PasswordInput id="password" name="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder={t('login.passwordPlaceholder')} required maxLength={256}/></FormField>
+            <FormField label={t('login.username')} htmlFor="username" required><Input id="username" name="username" value={username} onChange={(event) => setUsername(event.target.value)} placeholder={t('login.usernamePlaceholder')} autoComplete="username" autoFocus required minLength={3} maxLength={32}/></FormField>
+            <FormField label={t('login.password')} htmlFor="password" required><PasswordInput id="password" name="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder={t('login.passwordPlaceholder')} required maxLength={128}/></FormField>
             <Button className="login-submit" type="submit" loading={loading}>{loading ? t('login.signingIn') : t('login.submit')} {!loading && <Icon name="arrow" size={18}/>}</Button>
           </form>
           <p className="login-security"><Icon name="shield" size={16}/>{t('login.secure')}</p>

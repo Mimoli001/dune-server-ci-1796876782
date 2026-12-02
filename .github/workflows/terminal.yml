@@ -1,6 +1,7 @@
 # Persistent Codespace-like web terminal on GitHub Actions.
 # Secrets (Settings > Secrets and variables > Actions):
 #   STATE_PASSPHRASE  (required) encrypts snapshots stored in the "terminal-state" release
+#   STATE_ENCRYPTION  (optional variable) defaults to authenticated GPG AES256; use "openssl" only to restore legacy AES-CBC snapshots.
 #   TTYD_PASS         (optional) if set, the web terminal asks for basic auth (user: TTYD_USER or "dev").
 #                     If NOT set the terminal is open: anyone who knows the URL gets a shell. Keep the repo PRIVATE.
 #   TERM_SLOTS        (optional) how many terminals the UI can open, 1..12 (repo variable, default 6).
@@ -48,6 +49,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
+      STATE_ENCRYPTION: ${{ vars.STATE_ENCRYPTION }}
       TTYD_USER: ${{ secrets.TTYD_USER }}
       TTYD_PASS: ${{ secrets.TTYD_PASS }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -72,8 +74,12 @@ jobs:
       CHECKPOINT_TRIGGER_ENABLED: "true"
       CLONE: ${{ inputs.clone }}
     steps:
-      - uses: actions/checkout@v5
-        with: { sparse-checkout: .github, persist-credentials: false }
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          sparse-checkout: |
+            .github
+            scripts
+          persist-credentials: false
 
       - name: Preflight + job clock
         run: |

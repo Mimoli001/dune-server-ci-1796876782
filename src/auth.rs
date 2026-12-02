@@ -49,6 +49,9 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> AppResult<Au
     ).bind(token_hash(&token)).fetch_optional(&state.pool).await?
         .ok_or(AppError::Unauthorized)?;
     let user = find_user(&state.pool, record.1).await?.ok_or(AppError::Unauthorized)?;
+    if !user.enabled {
+        return Err(AppError::Unauthorized);
+    }
     Ok(Authenticated {
         user,
         session_id: record.0,

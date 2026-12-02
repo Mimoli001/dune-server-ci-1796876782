@@ -1,5 +1,5 @@
-import { forwardRef, useEffect, useId, useRef, useState } from 'react';
-import type { ButtonHTMLAttributes, HTMLAttributes, InputHTMLAttributes, ReactNode } from 'react';
+import { cloneElement, forwardRef, useEffect, useId, useRef, useState } from 'react';
+import type { ButtonHTMLAttributes, HTMLAttributes, InputHTMLAttributes, ReactElement, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useLanguage } from '../context/LanguageContext';
 import { ApiError } from '../lib/api';
@@ -29,9 +29,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   );
 });
 
-export function IconButton({ label, icon, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; icon: IconName }) {
-  return <button className={`icon-button ${className}`} aria-label={label} title={label} {...props}><Icon name={icon} size={19} /></button>;
-}
+export const IconButton = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLButtonElement> & { label: string; icon: IconName }>(function IconButton({ label, icon, className = '', ...props }, ref) {
+  return <button ref={ref} className={`icon-button ${className}`} aria-label={label} title={label} {...props}><Icon name={icon} size={19} /></button>;
+});
 
 export function Card({ children, className = '', ...props }: HTMLAttributes<HTMLDivElement>) {
   return <section className={`card ${className}`} {...props}>{children}</section>;
@@ -47,13 +47,18 @@ export function PageHeader({ eyebrow, title, subtitle, actions }: { eyebrow: str
 }
 
 export function FormField({ label, htmlFor, hint, error, required, children }: {
-  label: string; htmlFor: string; hint?: string; error?: string; required?: boolean; children: ReactNode;
+  label: string; htmlFor: string; hint?: string; error?: string; required?: boolean; children: ReactElement;
 }) {
+  const descriptionId = useId();
+  const control = cloneElement(children, {
+    'aria-describedby': error || hint ? descriptionId : undefined,
+    'aria-invalid': error ? true : undefined,
+  } as HTMLAttributes<HTMLElement>);
   return (
     <div className={`form-field ${error ? 'has-error' : ''}`}>
       <label htmlFor={htmlFor}>{label}{required && <span className="required" aria-hidden="true"> *</span>}</label>
-      {children}
-      {error ? <p className="field-error" role="alert">{error}</p> : hint ? <p className="field-hint">{hint}</p> : null}
+      {control}
+      {error ? <p id={descriptionId} className="field-error" role="alert">{error}</p> : hint ? <p id={descriptionId} className="field-hint">{hint}</p> : null}
     </div>
   );
 }
@@ -123,23 +128,31 @@ export function ProgressBar({ value, label, tone }: { value: number; label?: str
 export function CopyButton({ value, label }: { value: string; label?: string }) {
   const { t } = useLanguage();
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
   const copy = async () => {
+    setFailed(false);
     try {
       await navigator.clipboard.writeText(value);
     } catch {
-      const element = document.createElement('textarea');
-      element.value = value;
-      element.style.position = 'fixed';
-      element.style.opacity = '0';
-      document.body.appendChild(element);
-      element.select();
-      document.execCommand('copy');
-      element.remove();
+      try {
+        const element = document.createElement('textarea');
+        element.value = value;
+        element.style.position = 'fixed';
+        element.style.opacity = '0';
+        document.body.appendChild(element);
+        element.select();
+        const success = document.execCommand('copy');
+        element.remove();
+        if (!success) throw new Error('copy failed');
+      } catch {
+        setFailed(true);
+        return;
+      }
     }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
-  return <Button type="button" variant={copied ? 'secondary' : 'primary'} size="sm" icon={copied ? 'check' : 'copy'} onClick={copy} aria-live="polite">{copied ? t('common.copied') : label || t('common.copy')}</Button>;
+  return <Button type="button" variant={copied ? 'secondary' : 'primary'} size="sm" icon={copied ? 'check' : 'copy'} onClick={copy} aria-live="polite">{failed ? t('common.copyFailed') : copied ? t('common.copied') : label || t('common.copy')}</Button>;
 }
 
 export function Modal({ title, description, children, footer, onClose, wide = false }: {
@@ -149,15 +162,18 @@ export function Modal({ title, description, children, footer, onClose, wide = fa
   const titleId = useId();
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
 
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const overflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const focusable = dialogRef.current?.querySelector<HTMLElement>('input, select, textarea, button');
+    const focusable = dialogRef.current?.querySelector<HTMLElement>('.modal-body input, .modal-body select, .modal-body textarea')
+      || dialogRef.current?.querySelector<HTMLElement>('button');
     focusable?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') onCloseRef.current();
       if (event.key !== 'Tab' || !dialogRef.current) return;
       const elements = Array.from(dialogRef.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]'));
       if (!elements.length) return;
@@ -168,7 +184,7 @@ export function Modal({ title, description, children, footer, onClose, wide = fa
     };
     document.addEventListener('keydown', onKeyDown);
     return () => { document.body.style.overflow = overflow; document.removeEventListener('keydown', onKeyDown); previous?.focus(); };
-  }, [onClose]);
+  }, []);
 
   return createPortal(
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
@@ -181,9 +197,9 @@ export function Modal({ title, description, children, footer, onClose, wide = fa
   );
 }
 
-export function ConfirmDialog({ title, text, confirmLabel, tone = 'danger', loading, onConfirm, onClose }: {
-  title: string; text: string; confirmLabel?: string; tone?: 'danger' | 'primary'; loading?: boolean; onConfirm: () => void; onClose: () => void;
+export function ConfirmDialog({ title, text, confirmLabel, tone = 'danger', loading, error, onConfirm, onClose }: {
+  title: string; text: string; confirmLabel?: string; tone?: 'danger' | 'primary'; loading?: boolean; error?: string; onConfirm: () => void; onClose: () => void;
 }) {
   const { t } = useLanguage();
-  return <Modal title={title} description={text} onClose={onClose} footer={<><Button variant="secondary" onClick={onClose}>{t('common.cancel')}</Button><Button variant={tone} loading={loading} onClick={onConfirm}>{confirmLabel || t('common.confirm')}</Button></>}><span className={`confirmation-symbol ${tone}`}><Icon name={tone === 'danger' ? 'alert' : 'check'} size={26}/></span></Modal>;
+  return <Modal title={title} description={text} onClose={onClose} footer={<><Button variant="secondary" onClick={onClose}>{t('common.cancel')}</Button><Button variant={tone} loading={loading} onClick={onConfirm}>{confirmLabel || t('common.confirm')}</Button></>}>{error && <Notice tone="error">{error}</Notice>}<span className={`confirmation-symbol ${tone}`}><Icon name={tone === 'danger' ? 'alert' : 'check'} size={26}/></span></Modal>;
 }

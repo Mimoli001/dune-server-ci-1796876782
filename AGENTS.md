@@ -108,7 +108,7 @@ Keep development-terminal snapshots and production backups distinct.
 
 Model IDs, never credentials, are configured with `AI_MODEL_9ROUTER_1..3` and `AI_MODEL_OPENCODE_FREE_1..2`. Use `opencode run --standalone --model ...`; do not use `--auto`. The authoritative prompt is `prompts/assistant_system.md` and the restricted working directory is `ai-sandbox/`.
 
-There is no incident executor, action proposal, action approval, automatic repair, workflow handoff, shell, direct SQL, dependency upgrade, Xray restart, UUID mutation, user mutation, DNS/firewall change or credential access. Assistant output is plain text, size-limited, rate-limited and treated as untrusted content. Existing VLESS connectivity is independent of assistant availability.
+There is no incident executor, action proposal, action approval, automatic repair, workflow handoff, shell, direct SQL, dependency upgrade, Xray restart, UUID mutation, user mutation, DNS/firewall change or credential access. Assistant output is plain text, size-limited, rate-limited and treated as untrusted content. A hard policy denies every tool action; the child environment is scrubbed and output/process concurrency is bounded. Existing VLESS connectivity is independent of assistant availability.
 
 ## 10. Code quality and security
 

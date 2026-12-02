@@ -53,23 +53,44 @@ pub async fn probe(hostname: &str, http: &reqwest::Client) -> AppResult<()> {
             response.status()
         )));
     }
+    let body = response
+        .text()
+        .await
+        .map_err(|_| AppError::Upstream("quick tunnel health response could not be read".into()))?;
+    if body.trim() != "mezd-tunnel-upstream-ok" {
+        return Err(AppError::Upstream(
+            "quick tunnel returned an unexpected health body".into(),
+        ));
+    }
     Ok(())
 }
 
 pub async fn ingest(state: &AppState, request: TunnelIngestRequest) -> AppResult<TunnelEndpoint> {
     let hostname = validate_quick_hostname(&request.quick_hostname)?;
+    if let Some(existing) = sqlx::query_as::<_, TunnelEndpoint>(
+        "SELECT * FROM tunnel_endpoints WHERE quick_hostname=$1 AND status='active'",
+    )
+    .bind(&hostname)
+    .fetch_optional(&state.pool)
+    .await?
+    {
+        probe(&hostname, &state.http).await?;
+        let existing = sqlx::query_as::<_, TunnelEndpoint>(
+            "UPDATE tunnel_endpoints SET last_healthcheck_at=now() WHERE id=$1 RETURNING *",
+        )
+        .bind(existing.id)
+        .fetch_one(&state.pool)
+        .await?;
+        return Ok(existing);
+    }
+    // Probe before changing any existing active endpoint. A failed replacement never
+    // removes the currently advertised working endpoint.
+    probe(&hostname, &state.http).await?;
     let id = Uuid::new_v4();
     let endpoint = sqlx::query_as::<_, TunnelEndpoint>(
         "INSERT INTO tunnel_endpoints (id,quick_hostname,upstream_hostname,action_run_id,status) VALUES ($1,$2,$3,$4,'probing') ON CONFLICT (quick_hostname) DO UPDATE SET action_run_id=EXCLUDED.action_run_id,status='probing',retired_at=NULL RETURNING *"
     ).bind(id).bind(&hostname).bind(&state.config.tunnel_upstream_host).bind(request.action_run_id)
         .fetch_one(&state.pool).await?;
-    if let Err(error) = probe(&hostname, &state.http).await {
-        sqlx::query("UPDATE tunnel_endpoints SET status='failed',last_healthcheck_at=now() WHERE id=$1")
-            .bind(endpoint.id)
-            .execute(&state.pool)
-            .await?;
-        return Err(error);
-    }
     let mut transaction = state.pool.begin().await?;
     sqlx::query("UPDATE tunnel_endpoints SET status='retired',retired_at=now() WHERE status='active' AND id<>$1")
         .bind(endpoint.id)
@@ -79,12 +100,15 @@ pub async fn ingest(state: &AppState, request: TunnelIngestRequest) -> AppResult
         "UPDATE tunnel_endpoints SET status='active',activated_at=now(),last_healthcheck_at=now(),retired_at=NULL WHERE id=$1 RETURNING *"
     ).bind(endpoint.id).fetch_one(&mut *transaction).await?;
     transaction.commit().await?;
-    crate::notifications::queue_admins(
+    if let Err(error) = crate::notifications::queue_admins(
         state,
         "tunnel.active",
         serde_json::json!({"hostname":active.quick_hostname,"upstream":active.upstream_hostname}),
     )
-    .await?;
+    .await
+    {
+        tracing::warn!(%error,"tunnel activated but notification could not be queued");
+    }
     Ok(active)
 }
 

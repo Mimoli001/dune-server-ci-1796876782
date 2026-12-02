@@ -23,7 +23,7 @@ pub async fn queue_admins_once(state: &AppState, kind: &str, payload: Value) -> 
         .fetch_all(&state.pool)
         .await?;
     for (admin_id,) in admins {
-        sqlx::query("INSERT INTO notifications(id,user_id,kind,payload) SELECT $1,$2,$3,$4 WHERE EXISTS(SELECT 1 FROM users WHERE id=$2 AND telegram_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$2 AND kind=$3 AND created_at>now()-interval '20 hours')")
+        sqlx::query("INSERT INTO notifications(id,user_id,kind,payload) SELECT $1,$2,$3,$4 WHERE EXISTS(SELECT 1 FROM users WHERE id=$2 AND telegram_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$2 AND kind=$3 AND payload=$4 AND created_at>now()-interval '20 hours')")
             .bind(Uuid::new_v4()).bind(admin_id).bind(kind).bind(&payload).execute(&state.pool).await?;
     }
     Ok(())
@@ -31,28 +31,32 @@ pub async fn queue_admins_once(state: &AppState, kind: &str, payload: Value) -> 
 
 pub async fn queue_user_once(state: &AppState, user_id: Uuid, kind: &str, payload: Value) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO notifications(id,user_id,kind,payload) SELECT $1,$2,$3,$4 WHERE EXISTS(SELECT 1 FROM users WHERE id=$2 AND telegram_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$2 AND kind=$3 AND created_at>now()-interval '20 hours')"
+        "INSERT INTO notifications(id,user_id,kind,payload) SELECT $1,$2,$3,$4 WHERE EXISTS(SELECT 1 FROM users WHERE id=$2 AND telegram_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$2 AND kind=$3 AND payload=$4 AND created_at>now()-interval '20 hours')"
     ).bind(Uuid::new_v4()).bind(user_id).bind(kind).bind(payload).execute(&state.pool).await?;
     Ok(())
 }
 
 pub async fn deliver_pending(state: &AppState) -> AppResult<()> {
     let pending = sqlx::query_as::<_, (Uuid,String,Value,Option<i64>,String)>(
-        "SELECT n.id,n.kind,n.payload,u.telegram_id,u.language FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.status='pending' AND n.attempts<5 AND u.telegram_id IS NOT NULL ORDER BY n.created_at LIMIT 20"
+        "WITH candidates AS (SELECT id FROM notifications WHERE (status='pending' AND attempts<5 AND next_attempt_at<=now() OR status='sending' AND claimed_at<now()-interval '5 minutes') ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED) UPDATE notifications n SET status='sending',claimed_at=now() FROM candidates c JOIN users u ON u.id=n.user_id WHERE n.id=c.id AND u.telegram_id IS NOT NULL RETURNING n.id,n.kind,n.payload,u.telegram_id,u.language"
     ).fetch_all(&state.pool).await?;
     for (id, kind, payload, telegram_id, language) in pending {
         let Some(telegram_id) = telegram_id else { continue };
         let text = render(&language, &kind, &payload);
         match state.telegram.send_message(telegram_id, &text, None).await {
             Ok(()) => {
-                sqlx::query("UPDATE notifications SET status='sent',sent_at=now(),attempts=attempts+1 WHERE id=$1")
+                sqlx::query("UPDATE notifications SET status='sent',sent_at=now(),attempts=attempts+1,claimed_at=NULL WHERE id=$1")
                     .bind(id)
                     .execute(&state.pool)
                     .await?;
             }
             Err(error) => {
-                sqlx::query("UPDATE notifications SET status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'pending' END,attempts=attempts+1,last_error=$2 WHERE id=$1")
-                .bind(id).bind(error.to_string().chars().take(300).collect::<String>()).execute(&state.pool).await?;
+                let retry_after = match &error {
+                    crate::AppError::RateLimited { retry_after_seconds } => *retry_after_seconds,
+                    _ => 30,
+                };
+                sqlx::query("UPDATE notifications SET status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'pending' END,attempts=attempts+1,next_attempt_at=now()+($2||' seconds')::interval,claimed_at=NULL,last_error=$3 WHERE id=$1")
+                .bind(id).bind(retry_after.to_string()).bind(error.to_string().chars().take(300).collect::<String>()).execute(&state.pool).await?;
             }
         }
     }
@@ -90,6 +94,14 @@ fn render(language: &str, kind: &str, payload: &Value) -> String {
         "user.disabled" => (
             "سرویس غیرفعال شد",
             format!("{username} به حد زمان یا حجم رسید و غیرفعال شد."),
+        ),
+        "tunnel.unhealthy" if english => (
+            "Tunnel health warning",
+            format!("Quick Tunnel {hostname} is unhealthy. Direct configs remain independent; a retired endpoint must not be used."),
+        ),
+        "tunnel.unhealthy" => (
+            "هشدار سلامت تانل",
+            format!("تانل {hostname} سالم نیست. کانفیگ Direct مستقل است؛ Endpoint حذف‌شده را استفاده نکنید."),
         ),
         "checkpoint" if english => (
             "Checkpoint requested",

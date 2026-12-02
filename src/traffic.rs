@@ -114,12 +114,26 @@ pub async fn enforce_limits(state: &AppState) -> AppResult<()> {
 }
 
 async fn disable_for_limit(state: &AppState, user: &UserRecord) -> AppResult<()> {
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(user.id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+    let user = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id=$1 AND role='user' FOR UPDATE")
+        .bind(user.id)
+        .fetch_one(&mut *transaction)
+        .await?;
+    if !user.enabled || (!user.is_expired() && (user.quota_bytes == 0 || user.used_bytes < user.quota_bytes)) {
+        return Ok(());
+    }
     let identity = crate::subscription::identity_for_user(&state.pool, user.id).await?;
-    state.xray.set_enabled(user, &identity, false).await?;
+    state.xray.set_enabled(&user, &identity, false).await?;
     sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
         .bind(user.id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
+    transaction.commit().await?;
+    crate::auth::revoke_user_sessions(&state.pool, user.id).await?;
     audit(
         state,
         user.id,

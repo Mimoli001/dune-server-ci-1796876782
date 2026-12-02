@@ -10,7 +10,7 @@ The administrator chat in web and Telegram is optional and disabled by default. 
 4. Set `AI_WORKDIR` to a directory with the same deny policies as `ai-sandbox/`.
 5. Validate sanitized test questions in staging, then set `AI_ASSISTANT_ENABLED=true`.
 
-OpenCode is invoked with `opencode run --standalone --model ...`, without `--auto`. Responses are limited to 20,000 characters, rate-limited per administrator and split safely for Telegram.
+OpenCode is invoked with `opencode run --standalone --model ...`, without `--auto`. A hard policy denies every tool action, backend secrets are removed from the child environment, output is bounded and at most two provider processes run concurrently. Responses are limited to 20,000 characters, rate-limited per administrator and split safely for Telegram. Messages containing obvious credential material are rejected before storage or provider invocation.
 
 ## Disable
 

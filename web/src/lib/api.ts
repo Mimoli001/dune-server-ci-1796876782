@@ -29,7 +29,7 @@ export class ApiError extends Error {
   }
 
   get unavailable() {
-    return [404, 405, 501].includes(this.status);
+    return [405, 501].includes(this.status);
   }
 }
 
@@ -156,8 +156,8 @@ export const api = {
       const result = await request<{ audit: AuditEntry[] }>('/admin/audit');
       return result.audit || [];
     },
-    chat: (message: string, language: Language) => request<AiChatResponse>('/admin/ai/chat', {
-      method: 'POST', body: { message, language },
+    chat: (message: string, language: Language, conversation_id?: string) => request<AiChatResponse>('/admin/ai/chat', {
+      method: 'POST', body: { message, language, conversation_id },
     }),
   },
 };

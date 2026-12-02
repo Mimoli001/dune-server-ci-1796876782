@@ -91,6 +91,9 @@ case "$TUNNEL_UPSTREAM_URL" in
     https://*) ;;
     *) fail "TUNNEL_UPSTREAM_URL must use HTTPS" ;;
 esac
+UPSTREAM_HOSTNAME=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$TUNNEL_UPSTREAM_URL")
+[ "$UPSTREAM_HOSTNAME" = "$TUNNEL_ORIGIN_HOST" ] || fail "Upstream URL host must equal TUNNEL_ORIGIN_HOST"
+[ "$TUNNEL_ORIGIN_HOST" = "t.go.mezd.ir" ] || fail "TUNNEL_ORIGIN_HOST must be t.go.mezd.ir for the required chain"
 case "$TUNNEL_HEALTH_PATH" in
     /*) ;;
     *) fail "TUNNEL_HEALTH_PATH must start with /" ;;
@@ -155,6 +158,7 @@ on_exit() {
     local rc=$?
     trap - EXIT
     stop_child
+    rm -f -- "$CONFIG_TUNNEL_STATUS_FILE"
     exit "$rc"
 }
 on_terminate() {
@@ -189,6 +193,7 @@ interruptible_sleep() {
 }
 
 launch_tunnel() {
+    rm -f -- "$CONFIG_TUNNEL_STATUS_FILE"
     : > "$LOG_FILE"
     chmod 0600 "$LOG_FILE"
     CURRENT_HOST=

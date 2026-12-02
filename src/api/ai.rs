@@ -26,7 +26,8 @@ pub async fn chat(
     auth::require_csrf(&state, &headers, &actor)?;
     crate::domain::validate_language(&request.language)?;
     let message = request.message.trim();
-    if message.is_empty() || message.len() > 8000 {
+    crate::ai::validate_assistant_message(message)?;
+    if message.is_empty() || message.chars().count() > 8000 {
         return Err(AppError::BadRequest("message must contain 1-8000 characters".into()));
     }
     let conversation_id = match request.conversation_id {
@@ -54,6 +55,17 @@ pub async fn chat(
             id
         }
     };
+    let history = sqlx::query_as::<_, (String, String)>(
+        "SELECT role,content FROM ai_messages WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 6",
+    )
+    .bind(conversation_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let history = history
+        .into_iter()
+        .rev()
+        .map(|(role, content)| json!({"role":role,"content":content.chars().take(1500).collect::<String>()}))
+        .collect::<Vec<_>>();
     sqlx::query("INSERT INTO ai_messages(id,conversation_id,role,content) VALUES($1,$2,'admin',$3)")
         .bind(Uuid::new_v4())
         .bind(conversation_id)
@@ -73,6 +85,7 @@ pub async fn chat(
         "direct_host":state.config.direct_host,
         "tunnel_upstream":state.config.tunnel_upstream_host,
         "active_tunnel":active_tunnel,
+        "history":history,
         "capabilities":"read_only_answer_only"
     });
     let answer = state.ai.complete(message, &request.language, context).await?;

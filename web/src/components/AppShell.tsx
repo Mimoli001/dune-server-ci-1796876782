@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -24,10 +24,13 @@ const adminNavigation: Array<{ to: string; key: string; icon: IconName; end?: bo
 
 function LanguageSwitch() {
   const { language, setLanguage, t } = useLanguage();
-  const { user } = useAuth();
+  const { user, updateUser } = useAuth();
   const change = (next: 'en' | 'fa') => {
+    if (!user) { setLanguage(next); return; }
     setLanguage(next);
-    if (user) void api.me.language(next).catch(() => undefined);
+    void api.me.language(next)
+      .then(() => updateUser({ ...user, language: next }))
+      .catch(() => setLanguage(user.language));
   };
   return (
     <div className="language-switch" role="group" aria-label={t('common.language')}>
@@ -43,19 +46,28 @@ export default function AppShell() {
   const { user, logout } = useAuth();
   const { t } = useLanguage();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(() => window.matchMedia('(max-width: 800px)').matches);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [signingOut, setSigningOut] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
 
   useEffect(() => setMenuOpen(false), [location.pathname]);
   useEffect(() => {
+    const media = window.matchMedia('(max-width: 800px)');
+    const update = () => setIsMobile(media.matches);
+    update(); media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+  useEffect(() => {
     if (!menuOpen) return;
-    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') setMenuOpen(false); };
+    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') { setMenuOpen(false); menuButtonRef.current?.focus(); } };
     document.addEventListener('keydown', close);
     return () => document.removeEventListener('keydown', close);
   }, [menuOpen]);
 
   if (!user) return null;
+  const closeMenu = () => { setMenuOpen(false); menuButtonRef.current?.focus(); };
   const handleLogout = async () => {
     setSigningOut(true);
     try { await logout(); navigate('/login', { replace: true }); } finally { setSigningOut(false); }
@@ -70,9 +82,9 @@ export default function AppShell() {
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">Skip to content</a>
-      {menuOpen && <button className="sidebar-scrim" aria-label={t('nav.collapse')} onClick={() => setMenuOpen(false)}/>}
-      <aside className={`sidebar ${menuOpen ? 'open' : ''}`} aria-label="Primary navigation">
-        <div className="sidebar-top"><Brand/><IconButton className="sidebar-close" icon="x" label={t('nav.collapse')} onClick={() => setMenuOpen(false)}/></div>
+      {menuOpen && <button className="sidebar-scrim" aria-label={t('nav.collapse')} onClick={closeMenu}/>}
+      <aside className={`sidebar ${menuOpen ? 'open' : ''}`} id="primary-sidebar" aria-label="Primary navigation" inert={isMobile && !menuOpen ? true : undefined} aria-hidden={isMobile && !menuOpen}>
+        <div className="sidebar-top"><Brand/><IconButton className="sidebar-close" icon="x" label={t('nav.collapse')} onClick={closeMenu}/></div>
         <nav className="sidebar-nav">
           <p className="nav-section-label">{t('nav.workspace')}</p>
           {navigation(userNavigation)}
@@ -85,8 +97,8 @@ export default function AppShell() {
       </aside>
       <div className="app-content">
         <header className="topbar">
-          <div className="topbar-leading"><IconButton className="menu-button" icon="menu" label={t('nav.open')} onClick={() => setMenuOpen(true)}/><div className="mobile-brand"><Brand/></div></div>
-          <div className="topbar-context"><span className="status-dot"/><span>{t('common.healthy')}</span></div>
+          <div className="topbar-leading"><IconButton ref={menuButtonRef} className="menu-button" icon="menu" label={t('nav.open')} aria-expanded={menuOpen} aria-controls="primary-sidebar" onClick={() => setMenuOpen(true)}/><div className="mobile-brand"><Brand/></div></div>
+          <div className="topbar-context"><span>{t('app.tagline')}</span></div>
           <LanguageSwitch/>
         </header>
         <main id="main-content" className="main-content" tabIndex={-1}><Outlet/></main>

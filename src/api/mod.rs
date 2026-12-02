@@ -6,8 +6,9 @@ mod user;
 
 use crate::{domain::HealthStatus, AppState};
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, Request},
     response::Json,
     routing::{get, post},
     Router,
@@ -73,7 +74,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             HeaderValue::from_static("no-referrer"),
         ))
         .layer(CatchPanicLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request<Body>| {
+            let path = request.uri().path();
+            let path = if path.starts_with("/s/") { "/s/[redacted]" } else { path };
+            tracing::info_span!("http.request", method = %request.method(), path)
+        }))
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Result<Json<HealthStatus>, crate::AppError> {
@@ -92,8 +97,4 @@ async fn health(State(state): State<Arc<AppState>>) -> Result<Json<HealthStatus>
         ai_enabled: state.config.ai_enabled,
         time: chrono::Utc::now(),
     }))
-}
-
-pub fn not_implemented() -> (StatusCode, &'static str) {
-    (StatusCode::NOT_IMPLEMENTED, "not implemented")
 }

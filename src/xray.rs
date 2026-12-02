@@ -81,8 +81,10 @@ impl ThreeXuiClient {
         }
         let value: Value = serde_json::from_str(&body)
             .map_err(|_| AppError::Upstream("3x-ui login returned non-JSON content".into()))?;
-        if value.get("success").and_then(Value::as_bool) == Some(false) {
-            return Err(AppError::Upstream("3x-ui rejected its configured credentials".into()));
+        if value.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(AppError::Upstream(
+                "3x-ui rejected its configured credentials or returned an incompatible response".into(),
+            ));
         }
         let cookie = cookie.ok_or_else(|| AppError::Upstream("3x-ui login did not return a session cookie".into()))?;
         *self.session_cookie.write().await = Some(cookie.clone());
@@ -119,14 +121,10 @@ impl ThreeXuiClient {
             if !status.is_success() {
                 return Err(AppError::Upstream(format!("3x-ui {path} returned HTTP {status}")));
             }
-            let value = if text.trim().is_empty() {
-                json!({"success":true})
-            } else {
-                serde_json::from_str(&text).map_err(|_| {
-                    AppError::Upstream("3x-ui returned a non-JSON response; session may have expired".into())
-                })?
-            };
-            if value.get("success").and_then(Value::as_bool) == Some(false) {
+            let value: Value = serde_json::from_str(&text).map_err(|_| {
+                AppError::Upstream("3x-ui returned an empty or non-JSON response; session may have expired".into())
+            })?;
+            if value.get("success").and_then(Value::as_bool) != Some(true) {
                 let message = value
                     .get("msg")
                     .and_then(Value::as_str)

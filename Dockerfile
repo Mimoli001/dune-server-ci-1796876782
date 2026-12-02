@@ -20,7 +20,8 @@ COPY migrations ./migrations
 COPY prompts ./prompts
 COPY seed ./seed
 COPY ai-sandbox ./ai-sandbox
-RUN chown -R node:node /app
+RUN mkdir -p /home/node/.local/share/opencode /home/node/.config/opencode /home/node/.cache /home/node/.9router \
+    && chown -R node:node /app /home/node/.local /home/node/.config /home/node/.cache /home/node/.9router
 USER node
 ENV APP_BIND=0.0.0.0:8080 AI_WORKDIR=/app/ai-sandbox
 EXPOSE 8080

@@ -72,16 +72,12 @@ export interface AdminUser extends User {
 
 export interface Tunnel {
   id?: UserId;
-  name?: string;
   quick_hostname: string;
   upstream_hostname?: string;
   status: string;
   created_at?: string;
   activated_at?: string | null;
   last_healthcheck_at?: string | null;
-  protocol?: string;
-  updated_at?: string | null;
-  latency_ms?: number | null;
 }
 
 export interface Incident {

@@ -59,9 +59,9 @@ stop_writers() {
             STOPPED_SERVICES+=("$service")
         fi
     done
+    WRITERS_STOPPED=1
     log "Stopping backend and 3x-ui to quiesce database writes"
     "${COMPOSE[@]}" stop --timeout 30 backend 3x-ui
-    WRITERS_STOPPED=1
 }
 
 service_was_stopped() {
@@ -74,14 +74,25 @@ service_was_stopped() {
 
 restart_writers() {
     [ "$WRITERS_STOPPED" -eq 1 ] || return 0
-    local service
+    local service rc=0
     for service in 3x-ui backend; do
         if service_was_stopped "$service"; then
             log "Starting $service"
-            "${COMPOSE[@]}" start "$service"
+            "${COMPOSE[@]}" start "$service" || rc=1
         fi
     done
     WRITERS_STOPPED=0
+    return "$rc"
+}
+
+record_checkpoint() {
+    local status=$1 snapshot=$2 kind=${3:-production} id detail
+    id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    snapshot=$(printf '%s' "$snapshot" | sed 's/[^A-Za-z0-9_.-]/_/g')
+    detail=$(printf '%s' "${4:-}" | sed "s/'/_/g")
+    "${COMPOSE[@]}" exec -T postgres sh -c \
+        "psql --username=\"\$POSTGRES_USER\" --dbname=\"\$POSTGRES_DB\" --no-psqlrc --tuples-only --no-align --command=\"INSERT INTO checkpoints(id,kind,status,snapshot_id,detail,completed_at) VALUES('$id','$kind','$status','$snapshot','$detail',now())\"" \
+        || log "WARNING: could not record checkpoint status in the panel"
 }
 
 make_work_dir() {

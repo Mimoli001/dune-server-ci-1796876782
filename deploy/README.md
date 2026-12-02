@@ -59,7 +59,7 @@ install -d -m 0700 deploy/secrets
 umask 077
 ```
 
-Edit `deploy/.env.production`. In particular, keep `APP_BINARY=mezd-panel`, set the real 3x-ui panel username in `XRAY_USERNAME`, and make `XRAY_INBOUND_ID`, `DEFAULT_WS_PATH`, and `XRAY_WEB_BASE_PATH` match the panel. Do not put real passwords in this file.
+Edit `deploy/.env.production`. In particular, set the real 3x-ui panel username in `XRAY_USERNAME`, and make `XRAY_INBOUND_ID`, `DEFAULT_WS_PATH`, and `XRAY_WEB_BASE_PATH` match the panel. Do not put real passwords in this file.
 
 For a first installation, the following generates independent random values. **Do not run these redirections over existing secrets during an upgrade or recovery.** Hex avoids URL-encoding ambiguity in the PostgreSQL URL.
 
@@ -69,6 +69,7 @@ openssl rand -hex 32 > deploy/secrets/bootstrap_admin_password
 openssl rand -hex 32 > deploy/secrets/xray_password
 openssl rand -hex 32 > deploy/secrets/tunnel_ingest_secret
 openssl rand -hex 32 > deploy/secrets/telegram_webhook_secret
+: > deploy/secrets/telegram_bot_token
 printf 'postgres://mezd:%s@postgres:5432/mezd' \
   "$(tr -d '\r\n' < deploy/secrets/postgres_password)" \
   > deploy/secrets/database_url
@@ -77,9 +78,9 @@ chmod 0600 deploy/secrets/*
 
 If `POSTGRES_USER` or `POSTGRES_DB` differs from `mezd`, create a matching `database_url` and correctly percent-encode any non-hex password. `database_url` and `postgres_password` describe the same credential and must be updated together.
 
-Compose mounts these files as secrets; the backend entrypoint exports their contents without printing them. This is file-based secret handling on a single Docker host, not a managed secret service. Protect the host and its backups, rotate values after disclosure, and consider a real secret manager for larger deployments.
+Compose mounts these files as secrets; the backend reads supported `NAME_FILE` variables directly without printing secrets. This is file-based secret handling on a single Docker host, not a managed secret service. Protect the host and its backups, rotate values after disclosure, and consider a real secret manager for larger deployments.
 
-`TELEGRAM_BOT_TOKEN` is optional. The webhook secret file is required by the backend even when Telegram is not configured. The optional read-only administrator assistant is disabled by default and no AI credentials are included. There is no self-healing executor.
+`deploy/secrets/telegram_bot_token` is optional and can remain empty to disable Telegram. The webhook secret file is required by the backend even when Telegram is not configured. The optional read-only administrator assistant is disabled by default and no AI credentials are included. There is no self-healing executor.
 
 ## 3. Initialize 3x-ui and Xray
 
@@ -131,7 +132,7 @@ curl --fail https://go.mezd.ir/.well-known/mezd-tunnel-health
 curl --fail https://t.go.mezd.ir/.well-known/mezd-tunnel-health
 ```
 
-These are HTTP checks, not proof of a valid VLESS authentication or WebSocket session. Test a real client on both paths. Backend health requires a successful PostgreSQL query. The 3x-ui healthcheck tests its panel TCP port; it does not prove every Xray inbound is configured correctly.
+The dedicated upstream health route returns `mezd-tunnel-upstream-ok`; the backend requires that exact body and rejects redirects. These are HTTP checks, not proof of a valid VLESS authentication or WebSocket session. Test a real client on both paths. Backend health requires a successful PostgreSQL query. The 3x-ui healthcheck tests its panel TCP port; it does not prove every Xray inbound is configured correctly.
 
 ## 5. Cloudflare and GitHub Actions tunnel operation
 
@@ -208,7 +209,7 @@ BACKUP_PASSPHRASE_FILE=/secure/path/mezd-backup-passphrase \
 The script:
 
 1. records which writers were running and stops backend and 3x-ui, leaving PostgreSQL running;
-2. creates a PostgreSQL custom-format dump and copies the quiesced `/etc/x-ui/x-ui.db`;
+2. creates a PostgreSQL custom-format dump and a consistent SQLite backup of `/etc/x-ui/x-ui.db` through SQLite's backup API, including any committed WAL content;
 3. records the PostgreSQL server/image and 3x-ui image versions, then writes SHA-256 checksums for both databases and metadata;
 4. tar/gzip-compresses the payload and encrypts it using GPG symmetric AES-256 with the passphrase read from a file;
 5. writes a separate SHA-256 checksum for the encrypted `.tar.gz.gpg` artifact and restarts previously running writers.
@@ -232,7 +233,7 @@ Afterward, check Compose health, sign in, verify users and Xray inbound IDs/UUID
 
 ### Disaster recovery on a new host
 
-1. Install prerequisites and restore the repository, production environment file, and all six secret files with their original permissions.
+1. Install prerequisites and restore the repository, production environment file, and all seven secret files with their original permissions.
 2. Point DNS only when ready; prevent an unintended public panel binding.
 3. Run `docker compose ... up -d postgres` and `docker compose ... create backend 3x-ui` so the database service and stopped target containers exist.
 4. Restore a verified checkpoint as above, then run `docker compose ... up -d` and inspect health.

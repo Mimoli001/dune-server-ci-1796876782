@@ -1,6 +1,6 @@
 use mezd_panel::{api, config::AppConfig, security::hash_password, workers, xray::ThreeXuiClient, AppState};
 use sqlx::postgres::PgPoolOptions;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 #[tokio::main]
@@ -35,13 +35,18 @@ async fn main() -> anyhow::Result<()> {
             .build()?,
     ));
     let state = Arc::new(AppState::new(config.clone(), pool, xray)?);
+    if config.telegram_bot_token.is_some() {
+        if let Err(error) = state.telegram.register_commands().await {
+            tracing::warn!(%error,"could not register Telegram command menus");
+        }
+    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let workers = workers::spawn(state.clone(), shutdown_rx);
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(address=%config.bind,"Mezd Panel is listening");
     tokio::select! {
-        result=axum::serve(listener,app)=>result?,
+        result=axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>())=>result?,
         _=shutdown_signal()=>{tracing::info!("shutdown signal received");}
     }
     let _ = shutdown_tx.send(true);
@@ -67,12 +72,14 @@ async fn import_top_sites(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     if rows.len() != 1000 {
         return Err(anyhow::anyhow!("top sites seed must contain exactly 1000 valid rows"));
     }
+    let mut transaction = pool.begin().await?;
+    sqlx::query("DELETE FROM top_sites").execute(&mut *transaction).await?;
     let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new("INSERT INTO top_sites(rank,domain) ");
     builder.push_values(rows, |mut row, (rank, domain)| {
         row.push_bind(rank).push_bind(domain);
     });
-    builder.push(" ON CONFLICT DO NOTHING");
-    builder.build().execute(pool).await?;
+    builder.build().execute(&mut *transaction).await?;
+    transaction.commit().await?;
     Ok(())
 }
 

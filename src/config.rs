@@ -1,6 +1,11 @@
 use crate::{AppError, AppResult};
 use secrecy::SecretString;
-use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    env,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -9,6 +14,7 @@ pub struct AppConfig {
     pub public_url: String,
     pub database_url: SecretString,
     pub trust_proxy: bool,
+    pub trusted_proxies: Vec<IpAddr>,
     pub secure_cookies: bool,
     pub bootstrap_admin_username: Option<String>,
     pub bootstrap_admin_password: Option<SecretString>,
@@ -53,6 +59,7 @@ impl AppConfig {
             public_url: required_url("APP_PUBLIC_URL")?,
             database_url: SecretString::from(required("DATABASE_URL")?),
             trust_proxy: boolean("APP_TRUST_PROXY", false)?,
+            trusted_proxies: ip_addresses("TRUSTED_PROXY_IPS")?,
             secure_cookies: boolean("APP_SECURE_COOKIES", true)?,
             bootstrap_admin_username: optional("BOOTSTRAP_ADMIN_USERNAME"),
             bootstrap_admin_password: optional("BOOTSTRAP_ADMIN_PASSWORD").map(SecretString::from),
@@ -85,6 +92,15 @@ impl AppConfig {
 }
 
 fn required(key: &str) -> AppResult<String> {
+    if let Ok(file) = env::var(format!("{key}_FILE")) {
+        let contents = std::fs::read_to_string(&file)
+            .map_err(|_| AppError::Internal(format!("required secret file for {key} is not readable")))?;
+        let value = contents.trim();
+        if value.is_empty() {
+            return Err(AppError::Internal(format!("required secret file for {key} is empty")));
+        }
+        return Ok(value.to_owned());
+    }
     optional(key).ok_or_else(|| AppError::Internal(format!("required environment variable {key} is missing")))
 }
 fn optional(key: &str) -> Option<String> {
@@ -135,6 +151,18 @@ fn path(key: &str, default: &str) -> AppResult<String> {
     }
     Ok(value)
 }
+fn ip_addresses(key: &str) -> AppResult<Vec<IpAddr>> {
+    let value = optional(key).unwrap_or_else(|| "127.0.0.1,::1".into());
+    value
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse()
+                .map_err(|_| AppError::Internal(format!("invalid IP address in {key}")))
+        })
+        .collect()
+}
+
 fn path_buf(key: &str, default: &str) -> PathBuf {
     optional(key).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }

@@ -21,7 +21,7 @@ pub async fn link(
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = auth::authenticate(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &auth)?;
-    let key = format!("link:{}:{}", auth.user.id, request.telegram_id);
+    let key = format!("link:{}", auth.user.id);
     state.link_limiter.check(&key)?;
     if let Err(error) = telegram::create_link_request(&state, &auth.user, request.telegram_id).await {
         state
@@ -38,10 +38,16 @@ pub async fn link(
 pub async fn unlink(State(state): State<Arc<AppState>>, headers: HeaderMap) -> AppResult<Json<serde_json::Value>> {
     let auth = auth::authenticate(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &auth)?;
+    let mut transaction = state.pool.begin().await?;
     sqlx::query("UPDATE users SET telegram_id=NULL WHERE id=$1")
         .bind(auth.user.id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
+    sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL")
+        .bind(auth.user.id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
 
@@ -65,11 +71,29 @@ pub async fn webhook(
     if !crate::security::constant_time_eq(supplied, state.config.telegram_webhook_secret.expose_secret()) {
         return Err(AppError::Unauthorized);
     }
-    telegram::handle_update(&state, update).await?;
-    Ok(Json(json!({"ok":true})))
-}
-
-#[allow(dead_code)]
-fn _link_cooldown() -> Duration {
-    Duration::from_secs(30)
+    let claimed = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO telegram_updates(update_id) VALUES($1) ON CONFLICT(update_id) DO UPDATE SET received_at=now(),completed_at=NULL WHERE telegram_updates.completed_at IS NULL AND telegram_updates.received_at<now()-interval '15 minutes' RETURNING update_id",
+    )
+    .bind(update.update_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(update_id) = claimed else {
+        return Ok(Json(json!({"ok":true,"duplicate":true})));
+    };
+    match telegram::handle_update(&state, update).await {
+        Ok(()) => {
+            sqlx::query("UPDATE telegram_updates SET completed_at=now() WHERE update_id=$1")
+                .bind(update_id)
+                .execute(&state.pool)
+                .await?;
+            Ok(Json(json!({"ok":true})))
+        }
+        Err(error) => {
+            sqlx::query("DELETE FROM telegram_updates WHERE update_id=$1 AND completed_at IS NULL")
+                .bind(update_id)
+                .execute(&state.pool)
+                .await?;
+            Err(error)
+        }
+    }
 }

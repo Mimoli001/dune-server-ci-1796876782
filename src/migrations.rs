@@ -1,31 +1,52 @@
-use crate::AppResult;
-use sqlx::PgPool;
+use crate::{AppError, AppResult};
+use sqlx::{Connection, PgConnection, PgPool};
 
-/// PostgreSQL-only forward migrations. Keeping this runner local avoids pulling
-/// MySQL/SQLite drivers and their unrelated native security surface into the panel.
+/// PostgreSQL-only forward migrations executed under a cluster-wide advisory lock.
 pub async fn run(pool: &PgPool) -> AppResult<()> {
+    let mut connection = pool.acquire().await?;
+    sqlx::query("SELECT pg_advisory_lock(hashtext('mezd_panel_schema_migrations'))")
+        .execute(&mut *connection)
+        .await?;
+    let result = run_locked(&mut connection).await;
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtext('mezd_panel_schema_migrations'))")
+        .execute(&mut *connection)
+        .await;
+    match result {
+        Err(error) => Err(error),
+        Ok(()) => {
+            unlocked?;
+            Ok(())
+        }
+    }
+}
+
+async fn run_locked(connection: &mut PgConnection) -> AppResult<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY,name TEXT NOT NULL,applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
-    ).execute(pool).await?;
-    // Compatibility with databases created by the initial SQLx-based prototype.
-    let initial_exists = sqlx::query_scalar::<_, Option<String>>("SELECT to_regclass('public.users')")
-        .fetch_one(pool)
-        .await?
-        .is_some();
-    if initial_exists {
+    ).execute(&mut *connection).await?;
+
+    // Baseline only the complete schema of the initial prototype. An arbitrary or
+    // partial users table must never suppress required DDL.
+    let prototype_tables = sqlx::query_scalar::<_,i64>(
+        "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN('users','service_identities','sessions','traffic_state')",
+    ).fetch_one(&mut *connection).await?;
+    if prototype_tables == 4 {
         sqlx::query("INSERT INTO schema_migrations(version,name) VALUES(1,'initial') ON CONFLICT(version) DO NOTHING")
-            .execute(pool)
+            .execute(&mut *connection)
             .await?;
+    } else if prototype_tables != 0 {
+        return Err(AppError::Internal("an incomplete prototype schema exists; restore a checkpoint or migrate it explicitly before starting the panel".into()));
     }
+
     for (version, name) in MIGRATIONS {
         let applied = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)")
             .bind(version)
-            .fetch_one(pool)
+            .fetch_one(&mut *connection)
             .await?;
         if applied {
             continue;
         }
-        let mut transaction = pool.begin().await?;
+        let mut transaction = connection.begin().await?;
         match version {
             1 => {
                 sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
@@ -37,11 +58,17 @@ pub async fn run(pool: &PgPool) -> AppResult<()> {
                     .execute(&mut *transaction)
                     .await?;
             }
-            _ => {
-                return Err(crate::AppError::Internal(format!(
-                    "unknown migration version {version}"
-                )))
+            3 => {
+                sqlx::raw_sql(include_str!("../migrations/0003_telegram_updates.sql"))
+                    .execute(&mut *transaction)
+                    .await?;
             }
+            4 => {
+                sqlx::raw_sql(include_str!("../migrations/0004_notification_delivery.sql"))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            _ => return Err(AppError::Internal(format!("unknown migration version {version}"))),
         }
         sqlx::query("INSERT INTO schema_migrations(version,name) VALUES($1,$2)")
             .bind(version)
@@ -54,4 +81,9 @@ pub async fn run(pool: &PgPool) -> AppResult<()> {
     Ok(())
 }
 
-static MIGRATIONS: &[(i64, &str)] = &[(1, "initial"), (2, "accounted_usage")];
+static MIGRATIONS: &[(i64, &str)] = &[
+    (1, "initial"),
+    (2, "accounted_usage"),
+    (3, "telegram_updates"),
+    (4, "notification_delivery"),
+];
