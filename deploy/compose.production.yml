@@ -1,0 +1,240 @@
+name: mezd
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.4.3}
+        ROUTER_VERSION: ${ROUTER_VERSION:-0.5.123}
+    image: ${BACKEND_IMAGE:-mezd-backend:local}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      APP_BIND: 0.0.0.0:8080
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-https://panel.mezd.ir}
+      APP_TRUST_PROXY: "true"
+      APP_SECURE_COOKIES: "true"
+      DATABASE_URL_FILE: /run/secrets/database_url
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD_FILE: /run/secrets/bootstrap_admin_password
+      XRAY_BASE_URL: http://3x-ui:2053
+      XRAY_USERNAME: ${XRAY_USERNAME:-CHANGE_ME_PANEL_USERNAME}
+      XRAY_PASSWORD_FILE: /run/secrets/xray_password
+      XRAY_INBOUND_ID: ${XRAY_INBOUND_ID:-1}
+      XRAY_WEB_BASE_PATH: ${XRAY_WEB_BASE_PATH:-/}
+      DIRECT_HOST: ${DIRECT_HOST:-go.mezd.ir}
+      TUNNEL_UPSTREAM_HOST: ${TUNNEL_UPSTREAM_HOST:-t.go.mezd.ir}
+      DEFAULT_WS_PATH: ${DEFAULT_WS_PATH:-/ws}
+      SUBSCRIPTION_TTL_SECONDS: ${SUBSCRIPTION_TTL_SECONDS:-300}
+      TUNNEL_INGEST_SECRET_FILE: /run/secrets/tunnel_ingest_secret
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_WEBHOOK_SECRET_FILE: /run/secrets/telegram_webhook_secret
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      CHECKPOINT_TRIGGER_PATH: /tmp/checkpoint-now
+      CHECKPOINT_TRIGGER_ENABLED: "false"
+      AI_ASSISTANT_ENABLED: ${AI_ASSISTANT_ENABLED:-false}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-90}
+      AI_WORKDIR: /app/ai-sandbox
+      AI_MODEL_9ROUTER_1: ${AI_MODEL_9ROUTER_1:-}
+      AI_MODEL_9ROUTER_2: ${AI_MODEL_9ROUTER_2:-}
+      AI_MODEL_9ROUTER_3: ${AI_MODEL_9ROUTER_3:-}
+      AI_MODEL_OPENCODE_FREE_1: ${AI_MODEL_OPENCODE_FREE_1:-}
+      AI_MODEL_OPENCODE_FREE_2: ${AI_MODEL_OPENCODE_FREE_2:-}
+      BACKEND_HEALTHCHECK_URL: ${BACKEND_HEALTHCHECK_URL:-http://127.0.0.1:8080/healthz}
+    secrets:
+      - source: database_url
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
+      - source: bootstrap_admin_password
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
+      - source: xray_password
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
+      - source: tunnel_ingest_secret
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
+      - source: telegram_webhook_secret
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
+    networks:
+      - application
+      - database
+    volumes:
+      - opencode_share:/home/node/.local/share/opencode
+      - opencode_config:/home/node/.config/opencode
+      - opencode_cache:/home/node/.cache
+      - router_data:/home/node/.9router
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --show-error --max-time 5 \"$${BACKEND_HEALTHCHECK_URL}\" >/dev/null"]
+      interval: 30s
+      timeout: 7s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  frontend:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    image: ${FRONTEND_IMAGE:-mezd-frontend:local}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - application
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+
+  postgres:
+    image: postgres:16.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mezd}
+      POSTGRES_DB: ${POSTGRES_DB:-mezd}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - source: postgres_password
+        mode: 0440
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - database
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging: *default-logging
+
+  3x-ui:
+    image: ghcr.io/mhsanaei/3x-ui:v2.6.5@sha256:a5da1fbc2627155caefdc7fbfe11e8f287f2188dba0e227e9d516dddef4702f7
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-UTC}
+      XUI_ENABLE_FAIL2BAN: "false"
+    volumes:
+      - xui_data:/etc/x-ui
+    # Loopback only. Forward this port over SSH for initial panel administration.
+    ports:
+      - "${XUI_ADMIN_BIND:-127.0.0.1:2053}:2053"
+    networks:
+      - application
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m,mode=1777
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/2053'"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_healthy
+      3x-ui:
+        condition: service_healthy
+    environment:
+      PANEL_HOST: ${PANEL_HOST:-panel.mezd.ir}
+      DIRECT_HOST: ${DIRECT_HOST:-go.mezd.ir}
+      TUNNEL_UPSTREAM_HOST: ${TUNNEL_UPSTREAM_HOST:-t.go.mezd.ir}
+      XRAY_INTERNAL_PORT: ${XRAY_INTERNAL_PORT:-8443}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "${EDGE_BIND_ADDRESS:-0.0.0.0}:80:80"
+      - "${EDGE_BIND_ADDRESS:-0.0.0.0}:443:443"
+      - "${EDGE_BIND_ADDRESS:-0.0.0.0}:443:443/udp"
+    networks:
+      - application
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+
+networks:
+  application:
+    driver: bridge
+  database:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+  xui_data:
+  caddy_data:
+  caddy_config:
+  opencode_share:
+  opencode_config:
+  opencode_cache:
+  router_data:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  database_url:
+    file: ./secrets/database_url
+  bootstrap_admin_password:
+    file: ./secrets/bootstrap_admin_password
+  xray_password:
+    file: ./secrets/xray_password
+  tunnel_ingest_secret:
+    file: ./secrets/tunnel_ingest_secret
+  telegram_webhook_secret:
+    file: ./secrets/telegram_webhook_secret

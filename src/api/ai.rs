@@ -1,0 +1,86 @@
+use crate::{auth, AppError, AppResult, AppState};
+use axum::{extract::State, http::HeaderMap, Json};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct ChatRequest {
+    pub message: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+    pub conversation_id: Option<Uuid>,
+}
+fn default_language() -> String {
+    "en".into()
+}
+
+pub async fn chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> AppResult<Json<Value>> {
+    let actor = auth::authenticate(&state, &headers).await?;
+    auth::require_admin(&actor)?;
+    auth::require_csrf(&state, &headers, &actor)?;
+    crate::domain::validate_language(&request.language)?;
+    let message = request.message.trim();
+    if message.is_empty() || message.len() > 8000 {
+        return Err(AppError::BadRequest("message must contain 1-8000 characters".into()));
+    }
+    let conversation_id = match request.conversation_id {
+        Some(id) => {
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM ai_conversations WHERE id=$1 AND admin_user_id=$2)",
+            )
+            .bind(id)
+            .bind(actor.user.id)
+            .fetch_one(&state.pool)
+            .await?;
+            if !exists {
+                return Err(AppError::NotFound);
+            }
+            id
+        }
+        None => {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO ai_conversations(id,admin_user_id,language) VALUES($1,$2,$3)")
+                .bind(id)
+                .bind(actor.user.id)
+                .bind(&request.language)
+                .execute(&state.pool)
+                .await?;
+            id
+        }
+    };
+    sqlx::query("INSERT INTO ai_messages(id,conversation_id,role,content) VALUES($1,$2,'admin',$3)")
+        .bind(Uuid::new_v4())
+        .bind(conversation_id)
+        .bind(message)
+        .execute(&state.pool)
+        .await?;
+    let rate_key = format!("ai:{}", actor.user.id);
+    state.link_limiter.check(&rate_key)?;
+    state.link_limiter.consume(
+        &rate_key,
+        20,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(300),
+    );
+    let active_tunnel = crate::tunnel::active(&state.pool).await?;
+    let context = json!({
+        "direct_host":state.config.direct_host,
+        "tunnel_upstream":state.config.tunnel_upstream_host,
+        "active_tunnel":active_tunnel,
+        "capabilities":"read_only_answer_only"
+    });
+    let answer = state.ai.complete(message, &request.language, context).await?;
+    sqlx::query("INSERT INTO ai_messages(id,conversation_id,role,content) VALUES($1,$2,'assistant',$3)")
+        .bind(Uuid::new_v4())
+        .bind(conversation_id)
+        .bind(&answer)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({"conversation_id":conversation_id,"message":answer})))
+}

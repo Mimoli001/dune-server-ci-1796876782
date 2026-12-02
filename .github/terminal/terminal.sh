@@ -26,6 +26,10 @@ CHUNK=1900M                                      # release assets are limited to
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
 SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the 6h cap
 UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
+CHECKPOINT_WARNING_SECONDS="${CHECKPOINT_WARNING_SECONDS:-600}"
+CONFIG_TUNNEL_ENABLED="${CONFIG_TUNNEL_ENABLED:-false}"
+CONFIG_TUNNEL_UPSTREAM="${CONFIG_TUNNEL_UPSTREAM:-https://t.go.mezd.ir}"
+CONFIG_TUNNEL_HOST_HEADER="${CONFIG_TUNNEL_HOST_HEADER:-t.go.mezd.ir}"
 LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
 # NOTE: ~/.9router (db, connect.env, runtime deps) and ~/.config/gh (hosts.yml, config.yml) are deliberately
@@ -766,6 +770,48 @@ NGX
       echo "### Terminal: ${url:-pending}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
     fi
   fi
+  if [ "$CONFIG_TUNNEL_ENABLED" = true ]; then
+    nohup bash "$0" config-tunnel-supervisor >"$WORK/config-tunnel-supervisor.log" 2>&1 &
+    echo $! >"$WORK/config-tunnel-supervisor.pid"
+  fi
+  notify "Mezd system restarted: terminal healthy, state restored, workers started. Direct host: ${DIRECT_HOST:-go.mezd.ir}; tunnel upstream: $CONFIG_TUNNEL_HOST_HEADER."
+}
+
+# ---------------------------------------------------------------- optional Mezd config tunnel
+# This is deliberately separate from the terminal's own tunnel. Every new quick hostname is
+# proxied to the fixed t.go.mezd.ir upstream; the panel activates it only after its own probe.
+config_tunnel_supervisor() {
+  [ "$CONFIG_TUNNEL_ENABLED" = true ] || return 0
+  local log="$WORK/config-tunnel.log" trigger="$STATE_DIR/workspaces/.config-tunnel-restart"
+  local pid="" url="" reported="" response=0
+  while true; do
+    rm -f "$trigger"; : > "$log"; reported=""
+    cloudflared tunnel --no-autoupdate --url "$CONFIG_TUNNEL_UPSTREAM" \
+      --http-host-header "$CONFIG_TUNNEL_HOST_HEADER" >"$log" 2>&1 & pid=$!
+    log "config tunnel supervisor started pid=$pid upstream=$CONFIG_TUNNEL_UPSTREAM"
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ -e "$trigger" ]; then
+        log "config tunnel restart requested by guarded orchestrator"
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        break
+      fi
+      url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" 2>/dev/null | head -n 1 || true)
+      if [ -n "$url" ] && [ "$url" != "$reported" ] && [ -n "${PANEL_TUNNEL_INGEST_URL:-}" ] && [ -n "${TUNNEL_INGEST_SECRET:-}" ]; then
+        hostname=${url#https://}
+        if curl -fsS -m 30 -X POST "$PANEL_TUNNEL_INGEST_URL" \
+          -H "Authorization: Bearer $TUNNEL_INGEST_SECRET" -H 'Content-Type: application/json' \
+          --data "{\"quick_hostname\":\"$hostname\",\"action_run_id\":\"${GITHUB_RUN_ID:-}\"}" >/dev/null 2>&1; then
+          reported="$url"
+          notify "Mezd Tunnel active: $hostname -> $CONFIG_TUNNEL_HOST_HEADER (same UUIDs; update subscriptions)."
+          log "config tunnel endpoint accepted by panel: $hostname"
+        fi
+      fi
+      sleep 5
+    done
+    wait "$pid" 2>/dev/null || true
+    sleep 5
+  done
 }
 
 # ---------------------------------------------------------------- final / hold
@@ -796,17 +842,19 @@ final() {   # usage: final [fromhold]
   timeout 30 docker stop -t 15 $CNAME >/dev/null 2>&1 || docker kill $CNAME >/dev/null 2>&1 || true
   if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"
+    notify "Final checkpoint completed successfully. A fresh run can restore the saved state."
     echo "::notice title=State saved::Final snapshot uploaded successfully — the next run will continue from it."
     { echo "### State saved successfully"; echo "Final snapshot uploaded and verified; the next run restores from it. No action needed."; } \
       >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
   else
     log "FINAL SAVE FAILED: see the error above; the previous complete snapshot is still intact"
+    notify "WARNING: final checkpoint failed. The previous complete snapshot is still intact; administrator attention is required."
     exit 1
   fi
 }
 
 hold() {
-  local deadline=$(( ${JOB_START:?} + SESSION_SECONDS )) last spid="" stop=0
+  local deadline=$(( ${JOB_START:?} + SESSION_SECONDS )) last spid="" stop=0 warned=0
   last=$(date +%s)
   # Cancel => SIGINT/SIGTERM straight to this process (the workflow uses `exec`): leave quickly,
   # the always() "final" step does the save.
@@ -815,6 +863,11 @@ hold() {
   while [ "$stop" = 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
     sleep 5 & wait $! || true
     [ "$stop" = 0 ] || break
+    local remaining=$(( deadline - $(date +%s) ))
+    if [ "$warned" = 0 ] && [ "$remaining" -le "$CHECKPOINT_WARNING_SECONDS" ]; then
+      warned=1
+      notify "Time safety margin reached ($(( remaining / 60 )) minutes left). No risky work should start; the final checkpoint is approaching."
+    fi
     local want=0
     if [ -e "$STATE_DIR/workspaces/.save-now" ]; then $SUDO rm -f "$STATE_DIR/workspaces/.save-now"; want=1   # in the terminal: touch /workspaces/.save-now
     elif [ $(( $(date +%s) - last )) -ge "$SAVE_EVERY" ]; then want=1; fi
@@ -833,5 +886,6 @@ hold() {
 
 case "${1:-}" in
   restore) restore;; boot) boot;; hold) hold;; final) final;; save) save;; client) build_client;;
-  *) echo "usage: terminal.sh restore|boot|hold|final|save|client" >&2; exit 2;;
+  config-tunnel-supervisor) config_tunnel_supervisor;;
+  *) echo "usage: terminal.sh restore|boot|hold|final|save|client|config-tunnel-supervisor" >&2; exit 2;;
 esac

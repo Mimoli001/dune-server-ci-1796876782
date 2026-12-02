@@ -1,0 +1,37 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+9router-backup-*.json
+secrets/
+.secrets/
+
+# Rust
+/target
+**/*.rs.bk
+
+# Frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Python and operations
+__pycache__/
+*.pyc
+backups/
+.save-now
+.config-tunnel-restart
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/

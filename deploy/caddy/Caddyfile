@@ -1,0 +1,50 @@
+{
+	admin off
+}
+
+# Private container health endpoint; Compose does not publish port 8080.
+http://:8080 {
+	respond /healthz "ok\n" 200
+	respond 404
+}
+
+{$PANEL_HOST:panel.mezd.ir} {
+	encode zstd gzip
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	# These handlers preserve the request URI. Only the explicitly exposed
+	# backend routes are reachable; no route proxies to the 3x-ui panel.
+	handle /api/* {
+		reverse_proxy backend:8080
+	}
+	handle /s/* {
+		reverse_proxy backend:8080
+	}
+	handle /healthz {
+		reverse_proxy backend:8080
+	}
+
+	handle {
+		reverse_proxy frontend:80
+	}
+}
+
+# Direct and quick-tunnel chains converge here. reverse_proxy performs no path
+# rewrite and supports WebSocket upgrades, so the configured UUID/path remain
+# unchanged. cloudflared supplies Host: t.go.mezd.ir for the quick-tunnel leg.
+{$DIRECT_HOST:go.mezd.ir}, {$TUNNEL_UPSTREAM_HOST:t.go.mezd.ir} {
+	@tunnel_health path /.well-known/mezd-tunnel-health
+	respond @tunnel_health "ok\n" 200
+
+	reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
+		header_up Host {host}
+		header_up X-Forwarded-Proto https
+	}
+}

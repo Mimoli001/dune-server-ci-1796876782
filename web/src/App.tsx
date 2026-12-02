@@ -1,0 +1,53 @@
+import { lazy, Suspense } from 'react';
+import type { ReactNode } from 'react';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import AppShell from './components/AppShell';
+import { Brand } from './components/Icon';
+import { LoadingBlock, Spinner } from './components/ui';
+import { useAuth } from './context/AuthContext';
+import LoginPage from './pages/LoginPage';
+
+const OverviewPage = lazy(() => import('./pages/OverviewPage'));
+const ConfigsPage = lazy(() => import('./pages/ConfigsPage'));
+const AccountPage = lazy(() => import('./pages/AccountPage'));
+const AdminDashboardPage = lazy(() => import('./pages/admin/AdminDashboardPage'));
+const AdminUsersPage = lazy(() => import('./pages/admin/AdminUsersPage'));
+const TunnelsPage = lazy(() => import('./pages/admin/TunnelsPage'));
+const IncidentsPage = lazy(() => import('./pages/admin/IncidentsPage'));
+const AiPage = lazy(() => import('./pages/admin/AiPage'));
+const AuditPage = lazy(() => import('./pages/admin/AuditPage'));
+const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
+
+function Protected({ children, admin = false }: { children: ReactNode; admin?: boolean }) {
+  const { user, loading } = useAuth();
+  const location = useLocation();
+  if (loading) return <div className="app-loading"><Brand/><Spinner size={25}/></div>;
+  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname }}/>;
+  if (admin && user.role !== 'admin') return <Navigate to="/" replace/>;
+  return children;
+}
+
+function PageSuspense({ children }: { children: ReactNode }) {
+  return <Suspense fallback={<LoadingBlock rows={5}/>}>{children}</Suspense>;
+}
+
+export default function App() {
+  const wrap = (page: ReactNode, admin = false) => <Protected admin={admin}><PageSuspense>{page}</PageSuspense></Protected>;
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage/>}/>
+      <Route element={<Protected><AppShell/></Protected>}>
+        <Route index element={wrap(<OverviewPage/>)}/>
+        <Route path="configs" element={wrap(<ConfigsPage/>)}/>
+        <Route path="account" element={wrap(<AccountPage/>)}/>
+        <Route path="admin" element={wrap(<AdminDashboardPage/>, true)}/>
+        <Route path="admin/users" element={wrap(<AdminUsersPage/>, true)}/>
+        <Route path="admin/tunnels" element={wrap(<TunnelsPage/>, true)}/>
+        <Route path="admin/incidents" element={wrap(<IncidentsPage/>, true)}/>
+        <Route path="admin/ai" element={wrap(<AiPage/>, true)}/>
+        <Route path="admin/audit" element={wrap(<AuditPage/>, true)}/>
+        <Route path="*" element={wrap(<NotFoundPage/>)}/>
+      </Route>
+    </Routes>
+  );
+}

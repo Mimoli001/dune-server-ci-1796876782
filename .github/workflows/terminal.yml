@@ -10,6 +10,9 @@
 # Variables: GIT_NAME, GIT_EMAIL (optional), CLAUDE_CODE_VERSION, CODEX_VERSION, QODER_VERSION
 #            (optional pins, default latest for each CLI). DESKTOP_IMAGE pins Selkies; optional
 #            DESKTOP_FRAMERATE and DESKTOP_VIDEO_BITRATE tune its software-encoded stream.
+#   TUNNEL_INGEST_SECRET (optional with CONFIG_TUNNEL_ENABLED) authenticates new Quick endpoints to the panel
+# Variables: CONFIG_TUNNEL_ENABLED=true, CONFIG_TUNNEL_UPSTREAM=https://t.go.mezd.ir,
+#            CONFIG_TUNNEL_HOST_HEADER=t.go.mezd.ir, PANEL_TUNNEL_INGEST_URL=https://panel.../api/v1/internal/tunnel
 #            opencode (@opencode/cli) and 9router are NOT pinned: every boot compares the installed
 #            version with npm and upgrades when missing or behind.
 #            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) and the
@@ -61,6 +64,12 @@ jobs:
       DESKTOP_FRAMERATE: ${{ vars.DESKTOP_FRAMERATE }}
       DESKTOP_VIDEO_BITRATE: ${{ vars.DESKTOP_VIDEO_BITRATE }}
       TERM_SLOTS: ${{ vars.TERM_SLOTS }}
+      CONFIG_TUNNEL_ENABLED: ${{ vars.CONFIG_TUNNEL_ENABLED }}
+      CONFIG_TUNNEL_UPSTREAM: ${{ vars.CONFIG_TUNNEL_UPSTREAM }}
+      CONFIG_TUNNEL_HOST_HEADER: ${{ vars.CONFIG_TUNNEL_HOST_HEADER }}
+      PANEL_TUNNEL_INGEST_URL: ${{ vars.PANEL_TUNNEL_INGEST_URL }}
+      TUNNEL_INGEST_SECRET: ${{ secrets.TUNNEL_INGEST_SECRET }}
+      CHECKPOINT_TRIGGER_ENABLED: "true"
       CLONE: ${{ inputs.clone }}
     steps:
       - uses: actions/checkout@v5

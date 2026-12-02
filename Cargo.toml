@@ -1,0 +1,66 @@
+[package]
+name = "mezd-panel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Secure bilingual VLESS user, traffic and operations management panel"
+license = "Proprietary"
+default-run = "mezd-panel"
+
+[lib]
+name = "mezd_panel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mezd-panel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+argon2 = "0.5"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+cookie = "0.18"
+dotenvy = "0.15"
+futures = "0.3"
+hex = "0.4"
+http = "1.2"
+http-body-util = "0.1"
+percent-encoding = "2.3"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "macros"] }
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["catch-panic", "limit", "request-id", "set-header", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2.5"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+zeroize = "1.8"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3.15"
+tower = { version = "0.5", features = ["util"] }
+wiremock = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

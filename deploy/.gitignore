@@ -1,0 +1,7 @@
+# Keep placeholder configuration tracked while excluding local runtime material.
+!.env.production.example
+.env.production
+secrets/
+backups/
+data/
+*.log

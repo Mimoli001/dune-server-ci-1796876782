@@ -1,0 +1,238 @@
+use crate::{
+    domain::{ServiceIdentity, TrafficSample, UserRecord},
+    xray::{client_email, XrayTraffic},
+    AppResult, AppState,
+};
+use futures::{stream, StreamExt};
+use regex::Regex;
+use sqlx::PgPool;
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
+
+pub async fn sync_all(state: &Arc<AppState>) -> AppResult<()> {
+    sync_counters(state).await?;
+    enforce_limits(state).await
+}
+
+pub async fn sync_counters(state: &Arc<AppState>) -> AppResult<()> {
+    let users = sqlx::query_as::<_, UserRecord>("SELECT u.* FROM users u JOIN service_identities s ON s.user_id=u.id WHERE u.role='user' AND s.revoked_at IS NULL").fetch_all(&state.pool).await?;
+    let identities = sqlx::query_as::<_, ServiceIdentity>("SELECT * FROM service_identities WHERE revoked_at IS NULL")
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .map(|identity| (identity.user_id, identity))
+        .collect::<HashMap<_, _>>();
+    stream::iter(
+        users
+            .into_iter()
+            .filter_map(|user| identities.get(&user.id).cloned().map(|identity| (user, identity))),
+    )
+    .map(|(user, identity)| {
+        let state = state.clone();
+        async move {
+            if let Err(error) = sync_one(&state, &user, &identity).await {
+                tracing::warn!(user_id=%user.id, error=%error, "traffic synchronization failed");
+            }
+        }
+    })
+    .buffer_unordered(8)
+    .collect::<Vec<_>>()
+    .await;
+    Ok(())
+}
+
+async fn sync_one(state: &AppState, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(user.id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+    let current = state.xray.traffic(identity).await?;
+    let previous = sqlx::query_as::<_, (i64, i64, bool)>(
+        "SELECT xray_up,xray_down,initialized FROM traffic_state WHERE user_id=$1 FOR UPDATE",
+    )
+    .bind(user.id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let (delta_up, delta_down) = deltas(previous, current);
+    sqlx::query(
+        "INSERT INTO traffic_state (user_id,xray_up,xray_down,initialized,last_sync_at,last_error,accounted_up,accounted_down) VALUES ($1,$2,$3,true,now(),NULL,$4,$5) ON CONFLICT(user_id) DO UPDATE SET xray_up=$2,xray_down=$3,initialized=true,last_sync_at=now(),last_error=NULL,accounted_up=traffic_state.accounted_up+$4,accounted_down=traffic_state.accounted_down+$5"
+    ).bind(user.id).bind(current.up).bind(current.down).bind(delta_up).bind(delta_down).execute(&mut *transaction).await?;
+    if delta_up > 0 || delta_down > 0 {
+        sqlx::query("UPDATE users SET used_bytes=used_bytes+$2 WHERE id=$1")
+            .bind(user.id)
+            .bind(delta_up.saturating_add(delta_down))
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            "INSERT INTO traffic_samples (user_id,bucket,upload_bytes,download_bytes) VALUES ($1,date_trunc('hour',now()),$2,$3) ON CONFLICT(user_id,bucket) DO UPDATE SET upload_bytes=traffic_samples.upload_bytes+$2,download_bytes=traffic_samples.download_bytes+$3"
+        ).bind(user.id).bind(delta_up).bind(delta_down).execute(&mut *transaction).await?;
+    }
+    transaction.commit().await?;
+    if user.quota_bytes > 0 {
+        let new_used = user.used_bytes.saturating_add(delta_up).saturating_add(delta_down);
+        for threshold in [80_i64, 90] {
+            let before = user.used_bytes.saturating_mul(100) / user.quota_bytes;
+            let after = new_used.saturating_mul(100) / user.quota_bytes;
+            if before < threshold && after >= threshold {
+                let payload = serde_json::json!({"username":user.username,"percent":threshold});
+                crate::notifications::queue_user_once(state, user.id, "user.quota", payload.clone()).await?;
+                crate::notifications::queue_admins(state, "user.quota", payload).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn deltas(previous: Option<(i64, i64, bool)>, current: XrayTraffic) -> (i64, i64) {
+    match previous {
+        Some((up, down, true)) => (
+            if current.up >= up { current.up - up } else { current.up },
+            if current.down >= down {
+                current.down - down
+            } else {
+                current.down
+            },
+        ),
+        _ => (current.up.max(0), current.down.max(0)),
+    }
+}
+
+pub async fn enforce_limits(state: &AppState) -> AppResult<()> {
+    let users = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE enabled=true AND role='user' AND (expires_at<=now() OR (quota_bytes>0 AND used_bytes>=quota_bytes))").fetch_all(&state.pool).await?;
+    for user in users {
+        if let Err(error) = disable_for_limit(state, &user).await {
+            tracing::warn!(user_id=%user.id,%error,"could not enforce user limit; retrying next cycle");
+        }
+    }
+    let expiring = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE enabled=true AND role='user' AND expires_at>now() AND expires_at<=now()+interval '24 hours'").fetch_all(&state.pool).await?;
+    for user in expiring {
+        let payload = serde_json::json!({"username":user.username,"expires_at":user.expires_at});
+        crate::notifications::queue_user_once(state, user.id, "user.expiry", payload.clone()).await?;
+        crate::notifications::queue_admins_once(state, "user.expiry", payload).await?;
+    }
+    Ok(())
+}
+
+async fn disable_for_limit(state: &AppState, user: &UserRecord) -> AppResult<()> {
+    let identity = crate::subscription::identity_for_user(&state.pool, user.id).await?;
+    state.xray.set_enabled(user, &identity, false).await?;
+    sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+        .bind(user.id)
+        .execute(&state.pool)
+        .await?;
+    audit(
+        state,
+        user.id,
+        "service.limit_enforced",
+        serde_json::json!({"reason":if user.is_expired(){"expired"}else{"quota_exhausted"}}),
+    )
+    .await?;
+    let payload = serde_json::json!({"username":user.username});
+    crate::notifications::queue_user_once(state, user.id, "user.disabled", payload.clone()).await?;
+    crate::notifications::queue_admins(state, "user.disabled", payload).await
+}
+
+pub async fn samples(pool: &PgPool, user_id: uuid::Uuid, days: i32) -> AppResult<Vec<TrafficSample>> {
+    Ok(sqlx::query_as::<_, TrafficSample>(
+        "SELECT date_trunc('day',bucket) AS bucket,sum(upload_bytes)::bigint AS upload_bytes,sum(download_bytes)::bigint AS download_bytes FROM traffic_samples WHERE user_id=$1 AND bucket>=now()-($2||' days')::interval GROUP BY 1 ORDER BY 1"
+    ).bind(user_id).bind(days.clamp(1, 90)).fetch_all(pool).await?)
+}
+
+pub async fn domain_usage(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+    days: i32,
+    limit: i64,
+) -> AppResult<Vec<crate::domain::DomainUsage>> {
+    Ok(sqlx::query_as::<_, crate::domain::DomainUsage>(
+        "SELECT d.domain,s.rank,s.category,sum(d.connections)::bigint AS connections,sum(d.observed_bytes)::bigint AS observed_bytes FROM domain_usage_hourly d JOIN top_sites s ON s.domain=d.domain WHERE d.user_id=$1 AND d.bucket>=now()-($2||' days')::interval GROUP BY d.domain,s.rank,s.category ORDER BY connections DESC,d.domain LIMIT $3"
+    ).bind(user_id).bind(days.clamp(1,90)).bind(limit.clamp(1,100)).fetch_all(pool).await?)
+}
+
+pub async fn record_domain_event(pool: &PgPool, user_id: uuid::Uuid, domain: &str) -> AppResult<bool> {
+    let Some(domain) = normalize_domain(domain) else {
+        return Ok(false);
+    };
+    let result = sqlx::query(
+        "INSERT INTO domain_usage_hourly (user_id,bucket,domain,connections,observed_bytes) SELECT $1,date_trunc('hour',now()),$2,1,NULL WHERE EXISTS (SELECT 1 FROM top_sites WHERE domain=$2 AND enabled=true) ON CONFLICT(user_id,bucket,domain) DO UPDATE SET connections=domain_usage_hourly.connections+1"
+    ).bind(user_id).bind(domain).execute(pool).await?;
+    Ok(result.rows_affected() == 1)
+}
+
+fn normalize_domain(value: &str) -> Option<String> {
+    let domain = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.parse::<IpAddr>().is_ok()
+        || domain.contains(['/', '@', ':', ' '])
+    {
+        return None;
+    }
+    if !domain
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(domain)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccessEvent {
+    pub email: String,
+    pub domain: String,
+}
+
+pub fn parse_access_log(line: &str) -> Option<AccessEvent> {
+    let pattern = Regex::new(r"accepted\s+(?:tcp|udp):([a-zA-Z0-9.-]+):\d+.*?\bemail:\s*(\S+)").ok()?;
+    let captures = pattern.captures(line)?;
+    Some(AccessEvent {
+        domain: captures.get(1)?.as_str().to_owned(),
+        email: captures.get(2)?.as_str().to_owned(),
+    })
+}
+
+pub fn user_id_for_email(email: &str, identities: &HashMap<String, uuid::Uuid>) -> Option<uuid::Uuid> {
+    identities.get(email).copied()
+}
+
+pub async fn identity_email_map(pool: &PgPool) -> AppResult<HashMap<String, uuid::Uuid>> {
+    let identities = sqlx::query_as::<_, ServiceIdentity>("SELECT * FROM service_identities WHERE revoked_at IS NULL")
+        .fetch_all(pool)
+        .await?;
+    Ok(identities
+        .into_iter()
+        .map(|identity| (client_email(&identity), identity.user_id))
+        .collect())
+}
+
+pub async fn audit(state: &AppState, actor: uuid::Uuid, action: &str, details: serde_json::Value) -> AppResult<()> {
+    sqlx::query("INSERT INTO audit_log (actor_user_id,action,details) VALUES ($1,$2,$3)")
+        .bind(actor)
+        .bind(action)
+        .bind(details)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn counters_do_not_get_double_counted_and_reset_is_detected() {
+        assert_eq!(deltas(None, XrayTraffic { up: 10, down: 20 }), (10, 20));
+        assert_eq!(deltas(Some((10, 20, true)), XrayTraffic { up: 15, down: 28 }), (5, 8));
+        assert_eq!(deltas(Some((100, 200, true)), XrayTraffic { up: 4, down: 8 }), (4, 8));
+    }
+    #[test]
+    fn parses_only_domain_access_events() {
+        let event = parse_access_log(
+            "2026/12/01 10:00:00 1.2.3.4:123 accepted tcp:Example.com:443 [ws >> direct] email: u_abc",
+        )
+        .unwrap();
+        assert_eq!(event.domain, "Example.com");
+        assert_eq!(event.email, "u_abc");
+        assert!(parse_access_log("rejected tcp:example.com:443").is_none());
+    }
+}

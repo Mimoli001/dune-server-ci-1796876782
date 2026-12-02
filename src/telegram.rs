@@ -1,0 +1,944 @@
+use crate::{
+    config::AppConfig,
+    domain::{Role, ServiceIdentity, UserRecord},
+    security::{hash_password, random_token, token_hash, validate_username},
+    subscription, AppError, AppResult, AppState,
+};
+use chrono::{Duration, Utc};
+use reqwest::StatusCode;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct TelegramClient {
+    token: Option<SecretString>,
+    pub username: Option<String>,
+    http: reqwest::Client,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CopyTextButton {
+    pub text: String,
+}
+#[derive(Debug, Serialize)]
+pub struct InlineButton {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_text: Option<CopyTextButton>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+impl InlineButton {
+    pub fn callback(text: impl Into<String>, data: impl Into<String>, style: Option<&str>) -> Self {
+        Self {
+            text: text.into(),
+            callback_data: Some(data.into()),
+            url: None,
+            copy_text: None,
+            style: style.map(str::to_owned),
+        }
+    }
+    pub fn copy(text: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            callback_data: None,
+            url: None,
+            copy_text: Some(CopyTextButton { text: value.into() }),
+            style: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Update {
+    pub update_id: i64,
+    pub message: Option<TgMessage>,
+    pub callback_query: Option<CallbackQuery>,
+}
+#[derive(Debug, Deserialize)]
+pub struct TgMessage {
+    pub from: Option<TgUser>,
+    pub chat: TgChat,
+    pub text: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct TgChat {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+#[derive(Debug, Deserialize)]
+pub struct TgUser {
+    pub id: i64,
+    pub first_name: Option<String>,
+    pub language_code: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    pub from: TgUser,
+    pub message: Option<TgMessage>,
+    pub data: Option<String>,
+}
+
+impl TelegramClient {
+    pub fn new(config: &AppConfig, http: reqwest::Client) -> Self {
+        Self {
+            token: config.telegram_bot_token.clone(),
+            username: config.telegram_bot_username.clone(),
+            http,
+        }
+    }
+
+    async fn api(&self, method: &str, body: Value) -> AppResult<Value> {
+        let token = self.token.as_ref().ok_or(AppError::Disabled)?;
+        let response = self
+            .http
+            .post(format!(
+                "https://api.telegram.org/bot{}/{}",
+                token.expose_secret(),
+                method
+            ))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| AppError::Upstream("Telegram transport failed".into()))?;
+        let status = response.status();
+        let value: Value = response
+            .json()
+            .await
+            .unwrap_or_else(|_| json!({"ok":false,"description":"invalid Telegram response"}));
+        if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
+            let description = value
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Telegram API request failed");
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(AppError::RateLimited {
+                    retry_after_seconds: value
+                        .pointer("/parameters/retry_after")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5),
+                });
+            }
+            return Err(AppError::Upstream(description.to_owned()));
+        }
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn send_message(
+        &self,
+        chat_id: i64,
+        html: &str,
+        keyboard: Option<Vec<Vec<InlineButton>>>,
+    ) -> AppResult<()> {
+        let mut body =
+            json!({"chat_id":chat_id,"text":html,"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
+        if let Some(keyboard) = keyboard {
+            body["reply_markup"] = json!({"inline_keyboard":keyboard});
+        }
+        self.api("sendMessage", body).await?;
+        Ok(())
+    }
+
+    pub async fn send_draft(&self, chat_id: i64, draft_id: i32) {
+        // Drafts are ephemeral. Failure is intentionally ignored because final sendMessage is authoritative.
+        let _ = self
+            .api(
+                "sendMessageDraft",
+                json!({"chat_id":chat_id,"draft_id":draft_id,"text":"Thinking…","can_stop":true}),
+            )
+            .await;
+    }
+
+    async fn answer_callback(&self, id: &str, text: &str) {
+        let _ = self
+            .api(
+                "answerCallbackQuery",
+                json!({"callback_query_id":id,"text":text,"show_alert":false}),
+            )
+            .await;
+    }
+
+    pub async fn send_link_confirmation(&self, user: &UserRecord, nonce: &str, telegram_id: i64) -> AppResult<()> {
+        let language = user.language.as_str();
+        let text = format!(
+            "<b>{}</b>\n\n{} <code>{}</code>\n{}",
+            escape(tr(language, "link_title")),
+            escape(tr(language, "link_body")),
+            escape(&user.username),
+            escape(tr(language, "link_expiry"))
+        );
+        self.send_message(
+            telegram_id,
+            &text,
+            Some(vec![vec![
+                InlineButton::callback(tr(language, "confirm"), format!("link:{nonce}"), Some("success")),
+                InlineButton::callback(tr(language, "cancel"), format!("link_cancel:{nonce}"), Some("danger")),
+            ]]),
+        )
+        .await
+    }
+}
+
+pub async fn create_link_request(state: &AppState, user: &UserRecord, telegram_id: i64) -> AppResult<()> {
+    if telegram_id <= 0 {
+        return Err(AppError::BadRequest("telegram_id must be a positive numeric ID".into()));
+    }
+    let nonce = random_token(32);
+    sqlx::query("INSERT INTO telegram_link_requests (id,user_id,telegram_id,action,nonce_hash,expires_at) VALUES ($1,$2,$3,'link',$4,$5)")
+        .bind(Uuid::new_v4()).bind(user.id).bind(telegram_id).bind(token_hash(&nonce)).bind(Utc::now()+Duration::minutes(10)).execute(&state.pool).await?;
+    if let Err(error) = state.telegram.send_link_confirmation(user, &nonce, telegram_id).await {
+        sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE nonce_hash=$1")
+            .bind(token_hash(&nonce))
+            .execute(&state.pool)
+            .await?;
+        return Err(AppError::Upstream(format!(
+            "Could not send a Telegram confirmation. Start the bot first and check the numeric ID: {error}"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn create_unlink_request(state: &AppState, user: &UserRecord) -> AppResult<()> {
+    let telegram_id = user
+        .telegram_id
+        .ok_or_else(|| AppError::BadRequest("Telegram is not linked".into()))?;
+    let nonce = random_token(32);
+    sqlx::query("INSERT INTO telegram_link_requests (id,user_id,telegram_id,action,nonce_hash,expires_at) VALUES ($1,$2,$3,'unlink',$4,$5)")
+        .bind(Uuid::new_v4()).bind(user.id).bind(telegram_id).bind(token_hash(&nonce)).bind(Utc::now()+Duration::minutes(10)).execute(&state.pool).await?;
+    let language = user.language.as_str();
+    state
+        .telegram
+        .send_message(
+            telegram_id,
+            &format!(
+                "<b>{}</b>\n{}",
+                escape(tr(language, "unlink_title")),
+                escape(tr(language, "unlink_body"))
+            ),
+            Some(vec![vec![
+                InlineButton::callback(tr(language, "confirm"), format!("unlink:{nonce}"), Some("danger")),
+                InlineButton::callback(tr(language, "cancel"), format!("unlink_cancel:{nonce}"), None),
+            ]]),
+        )
+        .await
+}
+
+async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) -> AppResult<()> {
+    if admin.role()? != Role::Admin {
+        return Err(AppError::Forbidden);
+    }
+    let chat_id = admin.telegram_id.ok_or(AppError::Unauthorized)?;
+    let parts = text.split_whitespace().collect::<Vec<_>>();
+    match parts.first().copied().unwrap_or("") {
+        "/users" => {
+            let users = sqlx::query_as::<_, UserRecord>(
+                "SELECT * FROM users WHERE role='user' ORDER BY created_at DESC LIMIT 20",
+            )
+            .fetch_all(&state.pool)
+            .await?;
+            let mut message = "<b>Latest users</b>\n\n".to_owned();
+            for user in users {
+                message.push_str(&format!(
+                    "• <code>{}</code> — {} — {} / {}\n",
+                    escape(&user.username),
+                    if user.enabled { "active" } else { "disabled" },
+                    escape(&format_bytes(user.used_bytes)),
+                    if user.quota_bytes == 0 {
+                        "∞".into()
+                    } else {
+                        format_bytes(user.quota_bytes)
+                    }
+                ));
+            }
+            message.push_str("\n/adduser username quota_gb days\n/resetpass username\n/disable username\n/enable username\n/delete username");
+            state.telegram.send_message(chat_id, &message, None).await
+        }
+        "/adduser" => {
+            if parts.len() != 4 {
+                return state
+                    .telegram
+                    .send_message(chat_id, "Usage: /adduser username quota_gb days", None)
+                    .await;
+            }
+            let username = parts[1];
+            validate_username(username)?;
+            let quota_gb = parts[2]
+                .parse::<f64>()
+                .map_err(|_| AppError::BadRequest("quota_gb must be numeric".into()))?;
+            let days = parts[3]
+                .parse::<i64>()
+                .map_err(|_| AppError::BadRequest("days must be a positive integer".into()))?;
+            if !(0.0..=1_000_000.0).contains(&quota_gb) || !(1..=3650).contains(&days) {
+                return Err(AppError::BadRequest("quota or days is outside allowed limits".into()));
+            }
+            let password = random_token(18);
+            let user_id = Uuid::new_v4();
+            let identity = ServiceIdentity {
+                user_id,
+                vless_uuid: Uuid::new_v4(),
+                subscription_token: random_token(32),
+                ws_path: state.config.default_ws_path.clone(),
+                created_at: Utc::now(),
+                revoked_at: None,
+            };
+            let quota = (quota_gb * 1024.0 * 1024.0 * 1024.0) as i64;
+            let mut transaction = state.pool.begin().await?;
+            let user=sqlx::query_as::<_,UserRecord>("INSERT INTO users(id,username,password_hash,role,quota_bytes,expires_at,language) VALUES($1,$2,$3,'user',$4,$5,'en') RETURNING *")
+                .bind(user_id).bind(username).bind(hash_password(&password)?).bind(quota).bind(Utc::now()+Duration::days(days)).fetch_one(&mut *transaction).await?;
+            sqlx::query(
+                "INSERT INTO service_identities(user_id,vless_uuid,subscription_token,ws_path) VALUES($1,$2,$3,$4)",
+            )
+            .bind(user_id)
+            .bind(identity.vless_uuid)
+            .bind(&identity.subscription_token)
+            .bind(&identity.ws_path)
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query("INSERT INTO traffic_state(user_id) VALUES($1)")
+                .bind(user_id)
+                .execute(&mut *transaction)
+                .await?;
+            state.xray.sync_user(&user, &identity).await?;
+            transaction.commit().await?;
+            bot_audit(
+                state,
+                admin.id,
+                "user.create.telegram",
+                user.id,
+                json!({"username":username}),
+            )
+            .await?;
+            state.telegram.send_message(chat_id,&format!("<b>User created</b>\n\nUsername: <code>{}</code>\nTemporary password: <code>{}</code>\n\nShare these manually through a secure channel. The user can change the password but not the username.",escape(username),escape(&password)),None).await
+        }
+        "/resetpass" => {
+            let user = find_regular_by_name(state, parts.get(1).copied()).await?;
+            let password = random_token(18);
+            sqlx::query("UPDATE users SET password_hash=$2 WHERE id=$1")
+                .bind(user.id)
+                .bind(hash_password(&password)?)
+                .execute(&state.pool)
+                .await?;
+            crate::auth::revoke_user_sessions(&state.pool, user.id).await?;
+            bot_audit(state, admin.id, "user.password_reset.telegram", user.id, json!({})).await?;
+            state
+                .telegram
+                .send_message(
+                    chat_id,
+                    &format!(
+                        "<b>Password reset</b>\n\nUsername: <code>{}</code>\nNew temporary password: <code>{}</code>",
+                        escape(&user.username),
+                        escape(&password)
+                    ),
+                    None,
+                )
+                .await
+        }
+        "/disable" | "/enable" => {
+            let user = find_regular_by_name(state, parts.get(1).copied()).await?;
+            let enabled = parts[0] == "/enable";
+            if enabled && (user.is_expired() || user.remaining_bytes() == 0) {
+                return Err(AppError::Conflict("user is expired or quota exhausted".into()));
+            }
+            let identity = subscription::identity_for_user(&state.pool, user.id).await?;
+            state.xray.set_enabled(&user, &identity, enabled).await?;
+            sqlx::query("UPDATE users SET enabled=$2 WHERE id=$1")
+                .bind(user.id)
+                .bind(enabled)
+                .execute(&state.pool)
+                .await?;
+            bot_audit(
+                state,
+                admin.id,
+                if enabled {
+                    "user.enable.telegram"
+                } else {
+                    "user.disable.telegram"
+                },
+                user.id,
+                json!({}),
+            )
+            .await?;
+            state
+                .telegram
+                .send_message(chat_id, if enabled { "User enabled" } else { "User disabled" }, None)
+                .await
+        }
+        "/delete" => {
+            let user = find_regular_by_name(state, parts.get(1).copied()).await?;
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO action_requests(id,action_type,payload,status,requested_by,expires_at) VALUES($1,'delete_user',$2,'proposed',$3,$4)")
+                .bind(id).bind(json!({"user_id":user.id})).bind(admin.id).bind(Utc::now()+Duration::minutes(10)).execute(&state.pool).await?;
+            state.telegram.send_message(chat_id,&format!("<b>Delete user?</b>\nUser <code>{}</code> will be removed from 3x-ui and the panel. UUID history will be lost.",escape(&user.username)),Some(vec![vec![InlineButton::callback("Confirm deletion",format!("user_delete:{id}"),Some("danger")),InlineButton::callback("Cancel",format!("user_delete_cancel:{id}"),None)]])).await
+        }
+        "/health" => {
+            let tunnel = crate::tunnel::active(&state.pool).await?;
+            state.telegram.send_message(chat_id,&format!("<b>System health</b>\nDatabase: healthy\nDirect: <code>{}</code>\nUpstream: <code>{}</code>\nQuick: <code>{}</code>",escape(&state.config.direct_host),escape(&state.config.tunnel_upstream_host),escape(&tunnel.map_or_else(||"none".into(),|v|v.quick_hostname))),None).await
+        }
+        "/checkpoint" => {
+            if !state.config.checkpoint_trigger_enabled {
+                return Err(AppError::Disabled);
+            }
+            tokio::fs::write(
+                &state.config.checkpoint_trigger_path,
+                b"requested-by-admin-in-telegram\n",
+            )
+            .await
+            .map_err(|e| AppError::Internal(format!("checkpoint trigger failed: {e}")))?;
+            state
+                .telegram
+                .send_message(
+                    chat_id,
+                    "Checkpoint requested. Avoid risky actions until completion.",
+                    None,
+                )
+                .await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn bot_audit(state: &AppState, admin: Uuid, action: &str, target: Uuid, details: Value) -> AppResult<()> {
+    sqlx::query("INSERT INTO audit_log(actor_user_id,action,target_type,target_id,details) VALUES($1,$2,'user',$3,$4)")
+        .bind(admin)
+        .bind(action)
+        .bind(target.to_string())
+        .bind(details)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+async fn find_regular_by_name(state: &AppState, username: Option<&str>) -> AppResult<UserRecord> {
+    let username = username
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| AppError::BadRequest("username is required".into()))?;
+    let user = crate::auth::find_user_by_username(&state.pool, username)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if user.role()? != Role::User {
+        return Err(AppError::BadRequest(
+            "operation is available only for regular users".into(),
+        ));
+    }
+    Ok(user)
+}
+
+async fn handle_user_delete(state: &Arc<AppState>, callback: CallbackQuery) -> AppResult<()> {
+    let admin = linked_user(state, callback.from.id)
+        .await?
+        .ok_or(AppError::Unauthorized)?;
+    if admin.role()? != Role::Admin {
+        state
+            .telegram
+            .answer_callback(&callback.id, "Administrator role required")
+            .await;
+        return Ok(());
+    }
+    if callback
+        .data
+        .as_deref()
+        .is_some_and(|data| data.starts_with("user_delete_cancel:"))
+    {
+        let id = callback
+            .data
+            .as_deref()
+            .and_then(|data| data.split_once(':').and_then(|(_, id)| id.parse::<Uuid>().ok()))
+            .ok_or_else(|| AppError::BadRequest("invalid deletion id".into()))?;
+        sqlx::query("UPDATE action_requests SET status='rejected',approved_by=$2 WHERE id=$1 AND requested_by=$2 AND action_type='delete_user' AND status='proposed' AND expires_at>now()")
+            .bind(id).bind(admin.id).execute(&state.pool).await?;
+        state.telegram.answer_callback(&callback.id, "Deletion cancelled").await;
+        return Ok(());
+    }
+    let id = callback
+        .data
+        .clone()
+        .and_then(|v| v.split_once(':').and_then(|(_, id)| id.parse::<Uuid>().ok()))
+        .ok_or_else(|| AppError::BadRequest("invalid deletion id".into()))?;
+    let row=sqlx::query_as::<_,(Value,)>("UPDATE action_requests SET status='executing',approved_by=$2 WHERE id=$1 AND requested_by=$2 AND action_type='delete_user' AND status='proposed' AND expires_at>now() RETURNING payload")
+        .bind(id).bind(admin.id).fetch_optional(&state.pool).await?;
+    let Some(row) = row else {
+        state
+            .telegram
+            .answer_callback(&callback.id, "Deletion expired or already processed")
+            .await;
+        return Ok(());
+    };
+    let outcome: AppResult<(Uuid, String)> = async {
+        let user_id = row
+            .0
+            .get("user_id")
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse::<Uuid>().ok())
+            .ok_or_else(|| AppError::Internal("invalid stored deletion payload".into()))?;
+        let user = crate::auth::find_user(&state.pool, user_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let identity = subscription::identity_for_user(&state.pool, user_id).await?;
+        state.xray.delete_user(&user, &identity).await?;
+        sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
+            .bind(user_id)
+            .execute(&state.pool)
+            .await?;
+        Ok((user_id, user.username))
+    }
+    .await;
+    match outcome {
+        Ok((user_id, username)) => {
+            sqlx::query("UPDATE action_requests SET status='done' WHERE id=$1")
+                .bind(id)
+                .execute(&state.pool)
+                .await?;
+            bot_audit(
+                state,
+                admin.id,
+                "user.delete.telegram",
+                user_id,
+                json!({"username":&username}),
+            )
+            .await?;
+            state
+                .telegram
+                .answer_callback(&callback.id, &format!("{username} deleted"))
+                .await;
+        }
+        Err(error) => {
+            sqlx::query("UPDATE action_requests SET status='failed',result=$2 WHERE id=$1")
+                .bind(id)
+                .bind(json!({"error":error.to_string()}))
+                .execute(&state.pool)
+                .await?;
+            state
+                .telegram
+                .answer_callback(&callback.id, "Deletion failed; you can review or recreate the request")
+                .await;
+        }
+    }
+    Ok(())
+}
+
+pub async fn handle_update(state: &Arc<AppState>, update: Update) -> AppResult<()> {
+    if let Some(callback) = update.callback_query {
+        return handle_callback(state, callback).await;
+    }
+    let Some(message) = update.message else {
+        return Ok(());
+    };
+    if message.chat.kind != "private" {
+        return Ok(());
+    }
+    let Some(from) = message.from else {
+        return Ok(());
+    };
+    let text = message.text.unwrap_or_default();
+    let user = linked_user(state, from.id).await?;
+    if text.starts_with("/start") {
+        return send_start(state, from.id, user.as_ref()).await;
+    }
+    let Some(user) = user else {
+        return send_unlinked(state, from.id).await;
+    };
+    let language = user.language.clone();
+    if text == "/unlink" {
+        return create_unlink_request(state, &user).await;
+    }
+    if text.starts_with("/language") {
+        let requested = text.split_whitespace().nth(1).unwrap_or("en");
+        crate::domain::validate_language(requested)?;
+        sqlx::query("UPDATE users SET language=$2 WHERE id=$1")
+            .bind(user.id)
+            .bind(requested)
+            .execute(&state.pool)
+            .await?;
+        return state
+            .telegram
+            .send_message(
+                from.id,
+                tr(requested, "language_changed"),
+                main_keyboard(requested, user.role()? == Role::Admin),
+            )
+            .await;
+    }
+    if text == "/usage" || text == "/status" {
+        return send_usage(state, &user).await;
+    }
+    if text == "/configs" {
+        return send_configs(state, &user).await;
+    }
+    if text == "/help" {
+        return send_start(state, from.id, Some(&user)).await;
+    }
+    if [
+        "/users",
+        "/adduser",
+        "/disable",
+        "/enable",
+        "/delete",
+        "/resetpass",
+        "/health",
+        "/checkpoint",
+    ]
+    .iter()
+    .any(|command| text == *command || text.starts_with(&format!("{command} ")))
+    {
+        return handle_admin_command(state, &user, &text).await;
+    }
+    if text.starts_with("/assistant") || (!text.starts_with('/') && user.role()? == Role::Admin) {
+        if user.role()? != Role::Admin {
+            return Err(AppError::Forbidden);
+        }
+        let question = text.strip_prefix("/assistant").unwrap_or(&text).trim();
+        if question.is_empty() {
+            return state
+                .telegram
+                .send_message(from.id, tr(&language, "assistant_hint"), None)
+                .await;
+        }
+        let rate_key = format!("ai:{}", user.id);
+        state.link_limiter.check(&rate_key)?;
+        state.link_limiter.consume(
+            &rate_key,
+            20,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(300),
+        );
+        state
+            .telegram
+            .send_draft(from.id, (rand::random::<u32>() & 0x7fff_ffff).max(1) as i32)
+            .await;
+        let context = json!({"source":"telegram","direct_host":state.config.direct_host,"tunnel_upstream":state.config.tunnel_upstream_host,"capabilities":"read_only_answer_only"});
+        match state.ai.complete(question, &language, context).await {
+            Ok(answer) => send_ai_response(&state.telegram, from.id, &answer, None).await?,
+            Err(error) => {
+                state
+                    .telegram
+                    .send_message(
+                        from.id,
+                        &format!("<b>AI Assistant</b>\n{}", escape(&error.public_for_admin())),
+                        None,
+                    )
+                    .await?
+            }
+        }
+        return Ok(());
+    }
+    state
+        .telegram
+        .send_message(
+            from.id,
+            tr(&language, "unknown_command"),
+            main_keyboard(&language, user.role()? == Role::Admin),
+        )
+        .await
+}
+
+async fn handle_callback(state: &Arc<AppState>, callback: CallbackQuery) -> AppResult<()> {
+    let data = callback.data.clone().unwrap_or_default();
+    if matches!(
+        data.as_str(),
+        "/usage" | "/status" | "/configs" | "/assistant" | "/users"
+    ) {
+        state.telegram.answer_callback(&callback.id, "Loading").await;
+        let user = linked_user(state, callback.from.id)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        return match data.as_str() {
+            "/usage" | "/status" => send_usage(state, &user).await,
+            "/configs" => send_configs(state, &user).await,
+            "/users" => handle_admin_command(state, &user, "/users").await,
+            _ => {
+                state
+                    .telegram
+                    .send_message(callback.from.id, tr(&user.language, "assistant_hint"), None)
+                    .await
+            }
+        };
+    }
+    if data.starts_with("user_delete:") || data.starts_with("user_delete_cancel:") {
+        return handle_user_delete(state, callback).await;
+    }
+    if data.starts_with("link_cancel:") || data.starts_with("unlink_cancel:") {
+        if let Some((_, nonce)) = data.split_once(':') {
+            sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE nonce_hash=$1 AND telegram_id=$2 AND consumed_at IS NULL")
+                .bind(token_hash(nonce)).bind(callback.from.id).execute(&state.pool).await?;
+        }
+        state.telegram.answer_callback(&callback.id, "Cancelled").await;
+        return Ok(());
+    }
+    let Some((action, nonce)) = data.split_once(':') else {
+        state.telegram.answer_callback(&callback.id, "Invalid request").await;
+        return Ok(());
+    };
+    if !matches!(action, "link" | "unlink") || nonce.len() < 32 {
+        state.telegram.answer_callback(&callback.id, "Invalid request").await;
+        return Ok(());
+    }
+    let mut transaction = state.pool.begin().await?;
+    let request = sqlx::query_as::<_, (Uuid,Uuid,i64,String)>("SELECT id,user_id,telegram_id,action FROM telegram_link_requests WHERE nonce_hash=$1 AND action=$2 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE")
+        .bind(token_hash(nonce)).bind(action).fetch_optional(&mut *transaction).await?;
+    let Some(request) = request else {
+        drop(transaction);
+        state
+            .telegram
+            .answer_callback(&callback.id, "This request has expired")
+            .await;
+        return Ok(());
+    };
+    if request.2 != callback.from.id {
+        drop(transaction);
+        state
+            .telegram
+            .answer_callback(
+                &callback.id,
+                "This confirmation belongs to a different Telegram account",
+            )
+            .await;
+        return Ok(());
+    }
+    let changed = if action == "link" {
+        sqlx::query("UPDATE users SET telegram_id=$2 WHERE id=$1 AND telegram_id IS NULL")
+            .bind(request.1)
+            .bind(request.2)
+            .execute(&mut *transaction)
+            .await?
+    } else {
+        sqlx::query("UPDATE users SET telegram_id=NULL WHERE id=$1 AND telegram_id=$2")
+            .bind(request.1)
+            .bind(request.2)
+            .execute(&mut *transaction)
+            .await?
+    };
+    if changed.rows_affected() != 1 {
+        return Err(AppError::Conflict(
+            "account linking state changed; create a new request".into(),
+        ));
+    }
+    let consumed =
+        sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL")
+            .bind(request.0)
+            .execute(&mut *transaction)
+            .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(AppError::Conflict("this request was already consumed".into()));
+    }
+    transaction.commit().await?;
+    state
+        .telegram
+        .answer_callback(
+            &callback.id,
+            if action == "link" {
+                "Telegram linked successfully"
+            } else {
+                "Telegram unlinked successfully"
+            },
+        )
+        .await;
+    Ok(())
+}
+
+async fn send_ai_response(
+    client: &TelegramClient,
+    chat_id: i64,
+    text: &str,
+    keyboard: Option<Vec<Vec<InlineButton>>>,
+) -> AppResult<()> {
+    let mut keyboard = keyboard;
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for character in text.chars() {
+        let encoded = escape(&character.to_string());
+        if current.len().saturating_add(encoded.len()) > 3500 && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push_str(&encoded);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    let last = chunks.len().saturating_sub(1);
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let body = if index == 0 {
+            format!("<b>AI Assistant</b>\n{chunk}")
+        } else {
+            chunk
+        };
+        client
+            .send_message(chat_id, &body, if index == last { keyboard.take() } else { None })
+            .await?;
+    }
+    Ok(())
+}
+
+async fn linked_user(state: &AppState, telegram_id: i64) -> AppResult<Option<UserRecord>> {
+    Ok(
+        sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE telegram_id=$1")
+            .bind(telegram_id)
+            .fetch_optional(&state.pool)
+            .await?,
+    )
+}
+
+async fn send_start(state: &AppState, telegram_id: i64, user: Option<&UserRecord>) -> AppResult<()> {
+    if let Some(user) = user {
+        let language = user.language.as_str();
+        return state
+            .telegram
+            .send_message(
+                telegram_id,
+                &format!(
+                    "<b>Mezd Panel</b>\n{} <b>{}</b>",
+                    escape(tr(language, "welcome")),
+                    escape(&user.username)
+                ),
+                main_keyboard(language, user.role()? == Role::Admin),
+            )
+            .await;
+    }
+    send_unlinked(state, telegram_id).await
+}
+
+async fn send_unlinked(state: &AppState, telegram_id: i64) -> AppResult<()> {
+    let text = format!("<b>Welcome to Mezd Panel</b>\n\nYour Telegram account is not linked yet.\n\n1. Sign in to the web panel.\n2. Open <b>Telegram Linking</b>.\n3. Enter this numeric ID:\n<code>{telegram_id}</code>\n4. Confirm the request sent here.\n\nYou can also use the copy button below.");
+    state
+        .telegram
+        .send_message(
+            telegram_id,
+            &text,
+            Some(vec![vec![InlineButton::copy(
+                "Copy numeric ID",
+                telegram_id.to_string(),
+            )]]),
+        )
+        .await
+}
+
+async fn send_usage(state: &AppState, user: &UserRecord) -> AppResult<()> {
+    let remaining = if user.quota_bytes == 0 {
+        "Unlimited".to_owned()
+    } else {
+        format_bytes(user.remaining_bytes())
+    };
+    let text = format!("<b>Service overview</b>\n\nStatus: <b>{}</b>\nUsed: <code>{}</code>\nRemaining: <code>{}</code>\nExpires: <code>{}</code>",
+        if user.enabled {"Active"} else {"Disabled"},format_bytes(user.used_bytes),remaining,escape(&user.expires_at.to_rfc3339()));
+    state
+        .telegram
+        .send_message(
+            user.telegram_id.unwrap_or_default(),
+            &text,
+            main_keyboard(&user.language, user.role()? == Role::Admin),
+        )
+        .await
+}
+
+async fn send_configs(state: &AppState, user: &UserRecord) -> AppResult<()> {
+    let identity = subscription::identity_for_user(&state.pool, user.id).await?;
+    let configs = subscription::configs(state, user, &identity).await?;
+    let mut text = format!(
+        "<b>Your configurations</b>\n\n<b>Subscription</b>\n<code>{}</code>\n\n<b>Direct</b>\n<code>{}</code>",
+        escape(&configs.subscription_url),
+        escape(&configs.direct.uri)
+    );
+    if let Some(tunnel) = configs.tunnel {
+        text.push_str(&format!("\n\n<b>Tunnel</b>\n<code>{}</code>", escape(&tunnel.uri)));
+    }
+    state
+        .telegram
+        .send_message(user.telegram_id.unwrap_or_default(), &text, None)
+        .await
+}
+
+fn main_keyboard(language: &str, admin: bool) -> Option<Vec<Vec<InlineButton>>> {
+    let mut rows = vec![vec![
+        InlineButton::callback(tr(language, "usage"), "/usage", Some("primary")),
+        InlineButton::callback(tr(language, "configs"), "/configs", None),
+    ]];
+    if admin {
+        rows.push(vec![
+            InlineButton::callback("Users", "/users", None),
+            InlineButton::callback("AI Assistant", "/assistant", None),
+        ]);
+    }
+    Some(rows)
+}
+
+fn format_bytes(bytes: i64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes == i64::MAX {
+        "Unlimited".into()
+    } else {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    }
+}
+pub fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+trait AdminError {
+    fn public_for_admin(&self) -> String;
+}
+impl AdminError for AppError {
+    fn public_for_admin(&self) -> String {
+        self.to_string()
+    }
+}
+
+fn tr(language: &str, key: &str) -> &'static str {
+    match (language, key) {
+        ("fa", "link_title") => "تأیید اتصال تلگرام",
+        ("fa", "link_body") => "درخواست اتصال برای حساب",
+        ("fa", "link_expiry") => "این درخواست ۱۰ دقیقه اعتبار دارد.",
+        ("fa", "confirm") => "تأیید",
+        ("fa", "cancel") => "انصراف",
+        ("fa", "unlink_title") => "تأیید لغو اتصال",
+        ("fa", "unlink_body") => "آیا اتصال تلگرام لغو شود؟",
+        ("fa", "language_changed") => "زبان به فارسی تغییر کرد.",
+        ("fa", "assistant_hint") => "پرسش خود را بعد از /assistant بنویسید.",
+        ("fa", "welcome") => "خوش آمدید،",
+        ("fa", "usage") => "مصرف من",
+        ("fa", "configs") => "کانفیگ‌ها",
+        ("fa", "unknown_command") => "دستور ناشناخته است. /help را ارسال کنید.",
+        (_, "link_title") => "Confirm Telegram linking",
+        (_, "link_body") => "A linking request was created for account",
+        (_, "link_expiry") => "This request expires in 10 minutes.",
+        (_, "confirm") => "Confirm",
+        (_, "cancel") => "Cancel",
+        (_, "unlink_title") => "Confirm unlinking",
+        (_, "unlink_body") => "Do you want to unlink this Telegram account?",
+        (_, "language_changed") => "Language changed to English.",
+        (_, "assistant_hint") => "Send your question after /assistant.",
+        (_, "welcome") => "Welcome,",
+        (_, "usage") => "My usage",
+        (_, "configs") => "Configurations",
+        (_, "unknown_command") => "Unknown command. Send /help.",
+        _ => "Mezd Panel",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn html_is_escaped() {
+        assert_eq!(escape("<b>&\""), "&lt;b&gt;&amp;&quot;");
+    }
+    #[test]
+    fn callback_fits_telegram_limit() {
+        let data = format!("link:{}", random_token(32));
+        assert!(data.len() <= 64);
+    }
+}

@@ -1,0 +1,15 @@
+target
+web/node_modules
+web/dist
+.git
+.github
+.env
+.env.*
+!.env.example
+9router-backup-*.json
+secrets
+.secrets
+data
+*.log
+README.md
+AGENTS.md
