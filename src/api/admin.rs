@@ -149,17 +149,27 @@ pub async fn delete_user(
 ) -> AppResult<Json<Value>> {
     let actor = admin(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &actor)?;
-    let user = ensure_regular_user(&state.pool, id).await?;
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+    let user = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id=$1 AND role='user' FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(AppError::NotFound)?;
     let identity = subscription::identity_for_user(&state.pool, id).await?;
     state.xray.delete_user(&user, &identity).await?;
     if let Err(error) = sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await
     {
         let _ = state.xray.sync_user(&user, &identity).await;
         return Err(AppError::Database(error));
     }
+    transaction.commit().await?;
     write_audit(&state.pool, actor.user.id, "user.delete", Some(id), json!({})).await?;
     Ok(Json(json!({"ok":true})))
 }

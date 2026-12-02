@@ -625,19 +625,27 @@ async fn handle_user_delete(state: &Arc<AppState>, callback: CallbackQuery) -> A
             .and_then(Value::as_str)
             .and_then(|v| v.parse::<Uuid>().ok())
             .ok_or_else(|| AppError::Internal("invalid stored deletion payload".into()))?;
-        let user = crate::auth::find_user(&state.pool, user_id)
+        let mut transaction = state.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(user_id.to_string())
+            .execute(&mut *transaction)
+            .await?;
+        let user = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id=$1 AND role='user' FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
             .await?
             .ok_or(AppError::NotFound)?;
         let identity = subscription::identity_for_user(&state.pool, user_id).await?;
         state.xray.delete_user(&user, &identity).await?;
         if let Err(error) = sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
             .bind(user_id)
-            .execute(&state.pool)
+            .execute(&mut *transaction)
             .await
         {
             let _ = state.xray.sync_user(&user, &identity).await;
             return Err(AppError::Database(error));
         }
+        transaction.commit().await?;
         Ok((user_id, user.username))
     }
     .await;
@@ -871,12 +879,6 @@ async fn handle_callback(state: &Arc<AppState>, callback: CallbackQuery) -> AppR
             "account linking state changed; create a new request".into(),
         ));
     }
-    if action == "link" {
-        sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL")
-            .bind(request.1)
-            .execute(&mut *transaction)
-            .await?;
-    }
     let consumed =
         sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL")
             .bind(request.0)
@@ -884,6 +886,15 @@ async fn handle_callback(state: &Arc<AppState>, callback: CallbackQuery) -> AppR
             .await?;
     if consumed.rows_affected() != 1 {
         return Err(AppError::Conflict("this request was already consumed".into()));
+    }
+    if action == "link" {
+        sqlx::query(
+            "UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND id<>$2 AND consumed_at IS NULL",
+        )
+        .bind(request.1)
+        .bind(request.0)
+        .execute(&mut *transaction)
+        .await?;
     }
     transaction.commit().await?;
     state

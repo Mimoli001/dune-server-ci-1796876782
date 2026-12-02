@@ -78,7 +78,16 @@ pub async fn webhook(
     .fetch_optional(&state.pool)
     .await?;
     let Some(update_id) = claimed else {
-        return Ok(Json(json!({"ok":true,"duplicate":true})));
+        let completed = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT completed_at FROM telegram_updates WHERE update_id=$1",
+        )
+        .bind(update.update_id)
+        .fetch_one(&state.pool)
+        .await?;
+        if completed.is_some() {
+            return Ok(Json(json!({"ok":true,"duplicate":true})));
+        }
+        return Err(AppError::Conflict("update is already being processed".into()));
     };
     match telegram::handle_update(&state, update).await {
         Ok(()) => {

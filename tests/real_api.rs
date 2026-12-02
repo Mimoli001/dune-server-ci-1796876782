@@ -8,7 +8,8 @@ use chrono::{Duration, Utc};
 use mezd_panel::{
     api,
     domain::{ServiceIdentity, UserRecord},
-    security::hash_password,
+    security::{hash_password, random_token, token_hash},
+    telegram::{CallbackQuery, TgUser, Update},
     xray::{XrayService, XrayTraffic},
     AppConfig, AppResult, AppState,
 };
@@ -281,6 +282,8 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         .next()
         .unwrap()
         .to_owned();
+    let user_auth = body(response).await?;
+    let user_csrf = user_auth["csrf_token"].as_str().unwrap().to_owned();
     let response = app
         .clone()
         .oneshot(request("GET", "/api/v1/me/configs", Value::Null))
@@ -311,6 +314,78 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     let mut forbidden = request("GET", "/api/v1/admin/users", Value::Null);
     forbidden.headers_mut().insert(header::COOKIE, user_cookie.parse()?);
     assert_eq!(app.clone().oneshot(forbidden).await?.status(), StatusCode::FORBIDDEN);
+
+    let nonce = random_token(32);
+    sqlx::query("INSERT INTO telegram_link_requests(id,user_id,telegram_id,action,nonce_hash,expires_at) VALUES($1,$2,$3,'link',$4,$5)")
+        .bind(Uuid::new_v4()).bind(user_id).bind(123456789_i64).bind(token_hash(&nonce)).bind(Utc::now()+Duration::minutes(10)).execute(&pool).await?;
+    let callback = CallbackQuery {
+        id: "confirm-link".into(),
+        from: TgUser {
+            id: 123456789,
+            first_name: Some("Alice".into()),
+            language_code: Some("en".into()),
+        },
+        message: None,
+        data: Some(format!("link:{nonce}")),
+    };
+    mezd_panel::telegram::handle_update(
+        &state,
+        Update {
+            update_id: 999001,
+            message: None,
+            callback_query: Some(callback),
+        },
+    )
+    .await?;
+    let linked = sqlx::query_scalar::<_, Option<i64>>("SELECT telegram_id FROM users WHERE id=$1")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(linked, Some(123456789));
+    let pending = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM telegram_link_requests WHERE user_id=$1 AND consumed_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        pending, 0,
+        "successful linking consumes the current and all outstanding requests"
+    );
+
+    let nonce = random_token(32);
+    sqlx::query("INSERT INTO telegram_link_requests(id,user_id,telegram_id,action,nonce_hash,expires_at) VALUES($1,$2,$3,'link',$4,$5)")
+        .bind(Uuid::new_v4()).bind(user_id).bind(123456789_i64).bind(token_hash(&nonce)).bind(Utc::now()+Duration::minutes(10)).execute(&pool).await?;
+    let unlink = authorized(
+        request("POST", "/api/v1/me/telegram/unlink", Value::Null),
+        &user_cookie,
+        &user_csrf,
+    );
+    assert_eq!(app.clone().oneshot(unlink).await?.status(), StatusCode::OK);
+    let pending = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM telegram_link_requests WHERE user_id=$1 AND consumed_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(pending, 0, "web unlink revokes all outstanding requests");
+
+    sqlx::query("INSERT INTO telegram_updates(update_id) VALUES(555)")
+        .execute(&pool)
+        .await?;
+    let mut in_progress = request("POST", "/api/v1/telegram/webhook", json!({"update_id":555}));
+    in_progress
+        .headers_mut()
+        .insert("x-telegram-bot-api-secret-token", "test-webhook-secret".parse()?);
+    assert_eq!(app.clone().oneshot(in_progress).await?.status(), StatusCode::CONFLICT);
+    sqlx::query("UPDATE telegram_updates SET completed_at=now() WHERE update_id=555")
+        .execute(&pool)
+        .await?;
+    let mut completed = request("POST", "/api/v1/telegram/webhook", json!({"update_id":555}));
+    completed
+        .headers_mut()
+        .insert("x-telegram-bot-api-secret-token", "test-webhook-secret".parse()?);
+    assert_eq!(app.clone().oneshot(completed).await?.status(), StatusCode::OK);
 
     let delete = authorized(
         request("DELETE", &format!("/api/v1/admin/users/{user_id}"), Value::Null),

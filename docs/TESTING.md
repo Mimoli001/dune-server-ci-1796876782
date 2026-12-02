@@ -28,6 +28,7 @@
 - The actual Caddy 2.8.4 binary validated `deploy/caddy/Caddyfile`, including the dedicated upstream health marker.
 - Notification delivery uses atomic `SKIP LOCKED` claims, retry delays and crash recovery; migration version 4 passed in the real integration database.
 - `node --check` passed for all terminal JavaScript after child-environment hardening.
+- Telegram linking was exercised through the real callback handler: the current nonce and all older requests are consumed, web unlink revokes pending requests, and completed duplicates are distinguished from in-progress updates without misreading SQL NULL.
 
 ## Not yet externally accepted
 

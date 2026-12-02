@@ -56,7 +56,7 @@ pub async fn chat(
         }
     };
     let history = sqlx::query_as::<_, (String, String)>(
-        "SELECT role,content FROM ai_messages WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 6",
+        "SELECT role,content FROM ai_messages WHERE conversation_id=$1 AND role='admin' ORDER BY created_at DESC LIMIT 6",
     )
     .bind(conversation_id)
     .fetch_all(&state.pool)
@@ -64,7 +64,11 @@ pub async fn chat(
     let history = history
         .into_iter()
         .rev()
-        .map(|(role, content)| json!({"role":role,"content":content.chars().take(1500).collect::<String>()}))
+        .filter_map(|(role, content)| {
+            crate::ai::validate_assistant_message(&content)
+                .ok()
+                .map(|_| json!({"role":role,"content":content.chars().take(1500).collect::<String>()}))
+        })
         .collect::<Vec<_>>();
     sqlx::query("INSERT INTO ai_messages(id,conversation_id,role,content) VALUES($1,$2,'admin',$3)")
         .bind(Uuid::new_v4())
