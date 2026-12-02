@@ -16,6 +16,13 @@ async fn main() -> anyhow::Result<()> {
     if config.environment == "production" && !config.secure_cookies {
         return Err(anyhow::anyhow!("APP_SECURE_COOKIES cannot be disabled in production"));
     }
+    if config.environment == "production"
+        && url::Url::parse(&config.public_url)
+            .ok()
+            .is_none_or(|url| url.scheme() != "https")
+    {
+        return Err(anyhow::anyhow!("APP_PUBLIC_URL must use HTTPS in production"));
+    }
     let pool = PgPoolOptions::new()
         .max_connections(20)
         .min_connections(1)

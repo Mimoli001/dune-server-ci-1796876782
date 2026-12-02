@@ -20,6 +20,7 @@ COPY migrations ./migrations
 COPY prompts ./prompts
 COPY seed ./seed
 COPY ai-sandbox ./ai-sandbox
+COPY --chmod=0444 ai-sandbox/opencode.jsonc /etc/opencode/opencode.jsonc
 RUN mkdir -p /home/node/.local/share/opencode /home/node/.config/opencode /home/node/.cache /home/node/.9router \
     && chown -R node:node /app /home/node/.local /home/node/.config /home/node/.cache /home/node/.9router
 USER node

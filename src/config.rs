@@ -50,6 +50,10 @@ impl AppConfig {
         .into_iter()
         .filter_map(|key| env::var(key).ok().filter(|value| !value.trim().is_empty()))
         .collect();
+        let xray_inbound_id = number("XRAY_INBOUND_ID", 1)?;
+        if xray_inbound_id <= 0 {
+            return Err(AppError::Internal("XRAY_INBOUND_ID must be positive".into()));
+        }
         Ok(Self {
             environment: optional("APP_ENV").unwrap_or_else(|| "development".into()),
             bind: optional("APP_BIND")
@@ -66,12 +70,12 @@ impl AppConfig {
             xray_base_url: required_url("XRAY_BASE_URL")?,
             xray_username: SecretString::from(required("XRAY_USERNAME")?),
             xray_password: SecretString::from(required("XRAY_PASSWORD")?),
-            xray_inbound_id: number("XRAY_INBOUND_ID", 1)?,
-            xray_web_base_path: optional("XRAY_WEB_BASE_PATH").unwrap_or_else(|| "/".into()),
+            xray_inbound_id,
+            xray_web_base_path: path("XRAY_WEB_BASE_PATH", "/")?,
             direct_host: hostname("DIRECT_HOST", "go.mezd.ir")?,
             tunnel_upstream_host: hostname("TUNNEL_UPSTREAM_HOST", "t.go.mezd.ir")?,
             default_ws_path: path("DEFAULT_WS_PATH", "/ws")?,
-            subscription_ttl_seconds: number("SUBSCRIPTION_TTL_SECONDS", 300)?,
+            subscription_ttl_seconds: number("SUBSCRIPTION_TTL_SECONDS", 3600)?,
             telegram_bot_token: optional("TELEGRAM_BOT_TOKEN")
                 .filter(|v| !v.is_empty())
                 .map(SecretString::from),
@@ -130,19 +134,48 @@ fn number<T: std::str::FromStr>(key: &str, default: T) -> AppResult<T> {
     })
 }
 fn required_url(key: &str) -> AppResult<String> {
-    let value = required(key)?;
-    let parsed = url::Url::parse(&value).map_err(|_| AppError::Internal(format!("{key} must be an absolute URL")))?;
+    parse_base_url(key, &required(key)?)
+}
+
+fn parse_base_url(key: &str, value: &str) -> AppResult<String> {
+    let parsed = url::Url::parse(value).map_err(|_| AppError::Internal(format!("{key} must be an absolute URL")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::Internal(format!("{key} must use HTTP(S)")));
     }
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+    {
+        return Err(AppError::Internal(format!(
+            "{key} must be an HTTP(S) origin without credentials, a path, query or fragment"
+        )));
+    }
     Ok(value.trim_end_matches('/').to_owned())
 }
+
 fn hostname(key: &str, default: &str) -> AppResult<String> {
-    let value = optional(key).unwrap_or_else(|| default.into());
-    if value.len() > 253 || value.contains(['/', ':', ' ', '@']) {
-        return Err(AppError::Internal(format!("invalid hostname in {key}")));
+    normalize_hostname(key, &optional(key).unwrap_or_else(|| default.into()))
+}
+
+fn normalize_hostname(key: &str, value: &str) -> AppResult<String> {
+    let normalized = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    let valid = !normalized.is_empty()
+        && normalized.len() <= 253
+        && normalized.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && label.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric())
+                && label.bytes().last().is_some_and(|byte| byte.is_ascii_alphanumeric())
+        });
+    if valid {
+        Ok(normalized)
+    } else {
+        Err(AppError::Internal(format!("invalid hostname in {key}")))
     }
-    Ok(value)
 }
 fn path(key: &str, default: &str) -> AppResult<String> {
     let value = optional(key).unwrap_or_else(|| default.into());
@@ -165,4 +198,43 @@ fn ip_addresses(key: &str) -> AppResult<Vec<IpAddr>> {
 
 fn path_buf(key: &str, default: &str) -> PathBuf {
     optional(key).map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_urls_are_origins_without_ambiguous_parts() {
+        assert_eq!(
+            parse_base_url("APP_PUBLIC_URL", "https://panel.mezd.ir/").unwrap(),
+            "https://panel.mezd.ir"
+        );
+        for invalid in [
+            "https://user:password@panel.mezd.ir",
+            "https://panel.mezd.ir/panel",
+            "https://panel.mezd.ir/?next=other",
+            "https://panel.mezd.ir/#fragment",
+            "file:///tmp/panel",
+        ] {
+            assert!(parse_base_url("APP_PUBLIC_URL", invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn hostnames_are_normalized_and_labels_validated() {
+        assert_eq!(normalize_hostname("DIRECT_HOST", "Go.Mezd.IR.").unwrap(), "go.mezd.ir");
+        for invalid in [
+            "bad#host.example",
+            "-bad.example",
+            "bad-.example",
+            "bad..example",
+            "حاکم.example",
+        ] {
+            assert!(
+                normalize_hostname("DIRECT_HOST", invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
 }

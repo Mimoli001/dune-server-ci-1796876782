@@ -97,6 +97,10 @@ impl TelegramClient {
         }
     }
 
+    pub fn is_available(&self) -> bool {
+        self.token.is_some()
+    }
+
     async fn api(&self, method: &str, body: Value) -> AppResult<Value> {
         let token = self.token.as_ref().ok_or(AppError::Disabled)?;
         let response = self
@@ -246,6 +250,27 @@ pub async fn create_link_request(state: &AppState, user: &UserRecord, telegram_i
     }
     let nonce = random_token(32);
     let mut transaction = state.pool.begin().await?;
+    let current = sqlx::query_scalar::<_, Option<i64>>("SELECT telegram_id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(user.id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if current.is_some() {
+        return Err(AppError::Conflict(
+            "unlink the current Telegram account before starting a new link".into(),
+        ));
+    }
+    let telegram_in_use =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE telegram_id=$1 AND id<>$2)")
+            .bind(telegram_id)
+            .bind(user.id)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if telegram_in_use {
+        return Err(AppError::Conflict(
+            "this Telegram account is already linked to another panel account".into(),
+        ));
+    }
     sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL")
         .bind(user.id)
         .execute(&mut *transaction)
@@ -258,9 +283,10 @@ pub async fn create_link_request(state: &AppState, user: &UserRecord, telegram_i
             .bind(token_hash(&nonce))
             .execute(&state.pool)
             .await?;
-        return Err(AppError::Upstream(format!(
-            "Could not send a Telegram confirmation. Start the bot first and check the numeric ID: {error}"
-        )));
+        tracing::warn!(%error,user_id=%user.id,"could not send Telegram link confirmation");
+        return Err(AppError::Upstream(
+            "Could not send a Telegram confirmation. Start the bot first and check the numeric ID.".into(),
+        ));
     }
     Ok(())
 }
@@ -366,7 +392,14 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
                 .bind(user_id)
                 .execute(&mut *transaction)
                 .await?;
-            state.xray.sync_user(&user, &identity).await?;
+            if let Err(error) = state.xray.sync_user(&user, &identity).await {
+                if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
+                    tracing::error!(%compensation_error,user_id=%user_id,"upstream client compensation failed; incident recorded");
+                    let _=sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
+                        .bind(Uuid::new_v4()).bind(json!({"user_id":user_id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+                }
+                return Err(error);
+            }
             if let Err(error) = transaction.commit().await {
                 if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
                     tracing::error!(%compensation_error,user_id=%user_id,"upstream client compensation failed; incident recorded");
@@ -406,12 +439,7 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
         "/resetpass" => {
             let user = find_regular_by_name(state, parts.get(1).copied()).await?;
             let password = random_token(18);
-            sqlx::query("UPDATE users SET password_hash=$2 WHERE id=$1")
-                .bind(user.id)
-                .bind(hash_password(&password)?)
-                .execute(&state.pool)
-                .await?;
-            crate::auth::revoke_user_sessions(&state.pool, user.id).await?;
+            crate::auth::update_password_and_revoke_sessions(&state.pool, user.id, hash_password(&password)?).await?;
             bot_audit(state, admin.id, "user.password_reset.telegram", user.id, json!({})).await?;
             state
                 .telegram
@@ -445,17 +473,28 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
                 return Err(AppError::Conflict("user is expired or quota exhausted".into()));
             }
             let identity = subscription::identity_for_user(&state.pool, user.id).await?;
-            state.xray.set_enabled(&user, &identity, enabled).await?;
+            if let Err(error) = state.xray.set_enabled(&user, &identity, enabled).await {
+                if let Err(compensation_error) = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await
+                {
+                    tracing::error!(%compensation_error,user_id=%user.id,"upstream enable-state compensation failed; incident recorded");
+                    let _=sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
+                        .bind(Uuid::new_v4()).bind(json!({"user_id":user.id,"expected_enabled":user.enabled})).execute(&state.pool).await;
+                }
+                return Err(error);
+            }
             if let Err(error) = sqlx::query("UPDATE users SET enabled=$2 WHERE id=$1")
                 .bind(user.id)
                 .bind(enabled)
                 .execute(&mut *transaction)
                 .await
             {
-                let _ = state.xray.set_enabled(&user, &identity, user.enabled).await;
+                let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
                 return Err(AppError::Database(error));
             }
-            transaction.commit().await?;
+            if let Err(error) = transaction.commit().await {
+                let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+                return Err(AppError::Database(error));
+            }
             if !enabled {
                 crate::auth::revoke_user_sessions(&state.pool, user.id).await?;
             }
@@ -636,7 +675,10 @@ async fn handle_user_delete(state: &Arc<AppState>, callback: CallbackQuery) -> A
             .await?
             .ok_or(AppError::NotFound)?;
         let identity = subscription::identity_for_user(&state.pool, user_id).await?;
-        state.xray.delete_user(&user, &identity).await?;
+        if let Err(error) = state.xray.delete_user(&user, &identity).await {
+            let _ = state.xray.sync_user(&user, &identity).await;
+            return Err(error);
+        }
         if let Err(error) = sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
             .bind(user_id)
             .execute(&mut *transaction)
@@ -645,7 +687,10 @@ async fn handle_user_delete(state: &Arc<AppState>, callback: CallbackQuery) -> A
             let _ = state.xray.sync_user(&user, &identity).await;
             return Err(AppError::Database(error));
         }
-        transaction.commit().await?;
+        if let Err(error) = transaction.commit().await {
+            let _ = state.xray.delete_user(&user, &identity).await;
+            return Err(AppError::Database(error));
+        }
         Ok((user_id, user.username))
     }
     .await;
@@ -861,6 +906,38 @@ async fn handle_callback(state: &Arc<AppState>, callback: CallbackQuery) -> AppR
             .await;
         return Ok(());
     }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(request.2.to_string())
+        .execute(&mut *transaction)
+        .await?;
+    let current = sqlx::query_scalar::<_, Option<i64>>("SELECT telegram_id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(request.1)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let target_in_use = action == "link"
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE telegram_id=$1 AND id<>$2)")
+            .bind(request.2)
+            .bind(request.1)
+            .fetch_one(&mut *transaction)
+            .await?;
+    let state_changed = if action == "link" {
+        current.is_some() || target_in_use
+    } else {
+        current != Some(request.2)
+    };
+    if state_changed {
+        sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL")
+            .bind(request.1)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        state
+            .telegram
+            .answer_callback(&callback.id, "The account linking state changed; create a new request")
+            .await;
+        return Ok(());
+    }
     let changed = if action == "link" {
         sqlx::query("UPDATE users SET telegram_id=$2 WHERE id=$1 AND telegram_id IS NULL")
             .bind(request.1)
@@ -875,27 +952,16 @@ async fn handle_callback(state: &Arc<AppState>, callback: CallbackQuery) -> AppR
             .await?
     };
     if changed.rows_affected() != 1 {
-        return Err(AppError::Conflict(
-            "account linking state changed; create a new request".into(),
+        return Err(AppError::Internal(
+            "Telegram linking update was unexpectedly rejected".into(),
         ));
     }
-    let consumed =
-        sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL")
-            .bind(request.0)
-            .execute(&mut *transaction)
-            .await?;
-    if consumed.rows_affected() != 1 {
-        return Err(AppError::Conflict("this request was already consumed".into()));
-    }
-    if action == "link" {
-        sqlx::query(
-            "UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND id<>$2 AND consumed_at IS NULL",
-        )
+    // Both linking and unlinking revoke every other outstanding request. In
+    // particular, an old link nonce must never restore trust after an unlink.
+    sqlx::query("UPDATE telegram_link_requests SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL")
         .bind(request.1)
-        .bind(request.0)
         .execute(&mut *transaction)
         .await?;
-    }
     transaction.commit().await?;
     state
         .telegram

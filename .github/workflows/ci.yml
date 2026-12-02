@@ -33,8 +33,9 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo build --locked --release
       - run: cargo install cargo-audit --locked && cargo audit
-      - run: bash -n .github/terminal/terminal.sh scripts/*.sh
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck --severity=warning scripts/*.sh .github/terminal/terminal.sh
+      - run: bash -n .github/terminal/terminal.sh scripts/*.sh tests/checkpoint_scripts_test.sh
+      - run: bash tests/checkpoint_scripts_test.sh
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck --severity=warning scripts/*.sh .github/terminal/terminal.sh tests/checkpoint_scripts_test.sh
 
   web:
     runs-on: ubuntu-latest

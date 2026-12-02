@@ -1,3 +1,4 @@
+use super::ApiJson;
 use crate::{
     auth,
     telegram::{self, Update},
@@ -17,7 +18,7 @@ pub struct LinkRequest {
 pub async fn link(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<LinkRequest>,
+    ApiJson(request): ApiJson<LinkRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = auth::authenticate(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &auth)?;
@@ -54,15 +55,17 @@ pub async fn unlink(State(state): State<Arc<AppState>>, headers: HeaderMap) -> A
 pub async fn info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> AppResult<Json<serde_json::Value>> {
     auth::authenticate(&state, &headers).await?;
     let username = state.telegram.username.as_deref().unwrap_or("");
-    Ok(Json(
-        json!({"bot_username":username,"deep_link":if username.is_empty(){None}else{Some(format!("https://t.me/{username}?start=link"))}}),
-    ))
+    Ok(Json(json!({
+        "available":state.telegram.is_available(),
+        "bot_username":username,
+        "deep_link":if username.is_empty(){None}else{Some(format!("https://t.me/{username}?start=link"))}
+    })))
 }
 
 pub async fn webhook(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(update): Json<Update>,
+    ApiJson(update): ApiJson<Update>,
 ) -> AppResult<Json<serde_json::Value>> {
     let supplied = headers
         .get("x-telegram-bot-api-secret-token")

@@ -105,7 +105,8 @@ export function Notice({ tone = 'info', children, onClose }: { tone?: 'info' | '
 }
 
 export function LoadingBlock({ rows = 3 }: { rows?: number }) {
-  return <div className="loading-block" role="status" aria-label="Loading">{Array.from({ length: rows }, (_, index) => <span className="skeleton" key={index}/>)}</div>;
+  const { t } = useLanguage();
+  return <div className="loading-block" role="status" aria-label={t('common.loading')}>{Array.from({ length: rows }, (_, index) => <span className="skeleton" key={index}/>)}</div>;
 }
 
 export function EmptyState({ icon = 'info', title, text, action }: { icon?: IconName; title: string; text?: string; action?: ReactNode }) {

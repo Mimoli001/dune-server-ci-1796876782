@@ -7,7 +7,7 @@ mod user;
 use crate::{domain::HealthStatus, AppState};
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, FromRequest, State},
     http::{header, HeaderValue, Request},
     response::Json,
     routing::{get, post},
@@ -20,6 +20,28 @@ use tower_http::{
     set_header::SetResponseHeaderLayer,
     trace::TraceLayer,
 };
+
+pub(crate) struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    Json<T>: FromRequest<S>,
+{
+    type Rejection = crate::AppError;
+
+    async fn from_request(request: Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|_| {
+                crate::AppError::BadRequest(
+                    "request body must be valid JSON with the required fields and an application/json content type"
+                        .into(),
+                )
+            })
+    }
+}
 
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()

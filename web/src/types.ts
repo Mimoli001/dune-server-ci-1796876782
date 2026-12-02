@@ -12,6 +12,7 @@ export interface User {
   enabled: boolean;
   language: Language;
   telegram_id: number | string | null;
+  has_service_identity?: boolean;
 }
 
 export interface AuthResponse {
@@ -59,7 +60,9 @@ export interface AdminOverview {
   users_active: number;
   users_expired: number;
   users_exhausted: number;
+  users_disabled?: number;
   bytes_total: number;
+  ai_enabled?: boolean;
   tunnel: { quick_hostname: string; status: string } | null;
   checkpoint: { last_success_at: string; status: string } | null;
 }
@@ -77,6 +80,7 @@ export interface Tunnel {
   status: string;
   created_at?: string;
   activated_at?: string | null;
+  retired_at?: string | null;
   last_healthcheck_at?: string | null;
 }
 

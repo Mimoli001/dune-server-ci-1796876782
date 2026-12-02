@@ -56,20 +56,23 @@ export function UsageChart({ samples }: { samples: UsageSample[] }) {
   );
 }
 
-export function HealthDonut({ active, expired, exhausted, total }: { active: number; expired: number; exhausted: number; total: number }) {
+export function HealthDonut({ active, expired, exhausted, disabled, total }: { active: number; expired: number; exhausted: number; disabled: number; total: number }) {
+  const { t } = useLanguage();
   const safeTotal = Math.max(total, 1);
   const activeLength = (active / safeTotal) * 100;
   const expiredLength = (expired / safeTotal) * 100;
   const exhaustedLength = (exhausted / safeTotal) * 100;
+  const disabledLength = (disabled / safeTotal) * 100;
   return (
     <div className="health-donut">
-      <svg viewBox="0 0 42 42" role="img" aria-label={`${active} active, ${expired} expired, ${exhausted} exhausted`}>
+      <svg viewBox="0 0 42 42" role="img" aria-label={`${active} ${t('common.active')}, ${expired} ${t('common.expired')}, ${exhausted} ${t('common.exhausted')}, ${disabled} ${t('common.disabled')}`}>
         <circle className="health-track" cx="21" cy="21" r="15.915" fill="none" strokeWidth="5"/>
         <circle className="health-active" cx="21" cy="21" r="15.915" fill="none" strokeWidth="5" strokeDasharray={`${activeLength} ${100 - activeLength}`} strokeDashoffset="25"/>
         <circle className="health-expired" cx="21" cy="21" r="15.915" fill="none" strokeWidth="5" strokeDasharray={`${expiredLength} ${100 - expiredLength}`} strokeDashoffset={25 - activeLength}/>
         <circle className="health-exhausted" cx="21" cy="21" r="15.915" fill="none" strokeWidth="5" strokeDasharray={`${exhaustedLength} ${100 - exhaustedLength}`} strokeDashoffset={25 - activeLength - expiredLength}/>
+        <circle className="health-disabled" cx="21" cy="21" r="15.915" fill="none" strokeWidth="5" strokeDasharray={`${disabledLength} ${100 - disabledLength}`} strokeDashoffset={25 - activeLength - expiredLength - exhaustedLength}/>
       </svg>
-      <div><strong>{total}</strong><span>total</span></div>
+      <div><strong>{total}</strong><span>{t('common.total')}</span></div>
     </div>
   );
 }

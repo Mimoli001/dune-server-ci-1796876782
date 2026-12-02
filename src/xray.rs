@@ -241,9 +241,14 @@ impl XrayService for ThreeXuiClient {
         }
         let traffic: Traffic = serde_json::from_value(object.clone())
             .map_err(|_| AppError::Upstream("unexpected 3x-ui traffic response".into()))?;
+        if traffic.up < 0 || traffic.down < 0 {
+            return Err(AppError::Upstream(
+                "3x-ui returned a negative traffic counter; the previous baseline was preserved".into(),
+            ));
+        }
         Ok(XrayTraffic {
-            up: traffic.up.max(0),
-            down: traffic.down.max(0),
+            up: traffic.up,
+            down: traffic.down,
         })
     }
 
@@ -352,6 +357,18 @@ mod tests {
             .await;
         let client = test_client(server.uri());
         assert!(client.traffic(&identity).await.is_err());
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(&route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success":true,"obj":{"up":-1,"down":100}
+            })))
+            .mount(&server)
+            .await;
+        let client = test_client(server.uri());
+        let error = client.traffic(&identity).await.unwrap_err();
+        assert!(error.to_string().contains("negative traffic counter"));
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+use super::ApiJson;
 use crate::{auth, AppError, AppResult, AppState};
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::Deserialize;
@@ -19,7 +20,7 @@ fn default_language() -> String {
 pub async fn chat(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<ChatRequest>,
+    ApiJson(request): ApiJson<ChatRequest>,
 ) -> AppResult<Json<Value>> {
     let actor = auth::authenticate(&state, &headers).await?;
     auth::require_admin(&actor)?;

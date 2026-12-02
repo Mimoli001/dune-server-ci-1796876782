@@ -12,6 +12,11 @@
     { "action": "execute", "resource": "*", "effect": "deny" }
   ],
   "policies": [
-    { "action": "tool.use", "resource": "*", "effect": "deny" }
+    { "action": "tool.use", "resource": "*", "effect": "deny" },
+    { "action": "mcp.use", "resource": "*", "effect": "deny" },
+    { "action": "skill.use", "resource": "*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "*", "effect": "deny" },
+    { "action": "websearch.use", "resource": "*", "effect": "deny" },
+    { "action": "integration.connect", "resource": "*", "effect": "deny" }
   ]
 }

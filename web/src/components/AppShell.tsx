@@ -5,7 +5,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { Brand, Icon } from './Icon';
 import type { IconName } from './Icon';
 import { IconButton } from './ui';
-import { api } from '../lib/api';
+import { hasServiceIdentity } from '../lib/access';
 
 const userNavigation: Array<{ to: string; key: string; icon: IconName; end?: boolean }> = [
   { to: '/', key: 'nav.overview', icon: 'grid', end: true },
@@ -24,13 +24,11 @@ const adminNavigation: Array<{ to: string; key: string; icon: IconName; end?: bo
 
 function LanguageSwitch() {
   const { language, setLanguage, t } = useLanguage();
-  const { user, updateUser } = useAuth();
+  const { user, changeLanguage } = useAuth();
   const change = (next: 'en' | 'fa') => {
+    if (next === language) return;
     if (!user) { setLanguage(next); return; }
-    setLanguage(next);
-    void api.me.language(next)
-      .then(() => updateUser({ ...user, language: next }))
-      .catch(() => setLanguage(user.language));
+    void changeLanguage(next).catch(() => { /* the provider restores the previous language */ });
   };
   return (
     <div className="language-switch" role="group" aria-label={t('common.language')}>
@@ -49,6 +47,7 @@ export default function AppShell() {
   const [isMobile, setIsMobile] = useState(() => window.matchMedia('(max-width: 800px)').matches);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -69,8 +68,17 @@ export default function AppShell() {
   if (!user) return null;
   const closeMenu = () => { setMenuOpen(false); menuButtonRef.current?.focus(); };
   const handleLogout = async () => {
+    if (signingOut) return;
     setSigningOut(true);
-    try { await logout(); navigate('/login', { replace: true }); } finally { setSigningOut(false); }
+    setLogoutError(false);
+    try {
+      await logout();
+      navigate('/login', { replace: true });
+    } catch {
+      setLogoutError(true);
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   const navigation = (items: typeof userNavigation) => items.map((item) => (
@@ -81,17 +89,18 @@ export default function AppShell() {
 
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#main-content">Skip to content</a>
+      <a className="skip-link" href="#main-content">{t('common.skipToContent')}</a>
       {menuOpen && <button className="sidebar-scrim" aria-label={t('nav.collapse')} onClick={closeMenu}/>}
-      <aside className={`sidebar ${menuOpen ? 'open' : ''}`} id="primary-sidebar" aria-label="Primary navigation" inert={isMobile && !menuOpen ? true : undefined} aria-hidden={isMobile && !menuOpen}>
+      <aside className={`sidebar ${menuOpen ? 'open' : ''}`} id="primary-sidebar" aria-label={t('nav.primary')} inert={isMobile && !menuOpen ? true : undefined} aria-hidden={isMobile && !menuOpen}>
         <div className="sidebar-top"><Brand/><IconButton className="sidebar-close" icon="x" label={t('nav.collapse')} onClick={closeMenu}/></div>
         <nav className="sidebar-nav">
           <p className="nav-section-label">{t('nav.workspace')}</p>
-          {navigation(userNavigation)}
+          {navigation(userNavigation.filter((item) => item.to !== '/configs' || hasServiceIdentity(user)))}
           {user.role === 'admin' && <><p className="nav-section-label admin-label">{t('nav.administration')}</p>{navigation(adminNavigation)}</>}
         </nav>
         <div className="sidebar-footer">
           <div className="account-chip"><span className="avatar">{user.username.slice(0, 1).toUpperCase()}</span><div><strong>{user.username}</strong><span>{t(user.role === 'admin' ? 'common.admin' : 'common.user')}</span></div><span className={`presence ${user.enabled ? '' : 'disabled'}`}/></div>
+          {logoutError && <div className="logout-error" role="alert"><span>{t('nav.logoutFailed')}</span><button type="button" onClick={handleLogout} disabled={signingOut}>{t('common.retry')}</button></div>}
           <button className="logout-button" onClick={handleLogout} disabled={signingOut}><Icon name="logout" size={18}/><span>{signingOut ? t('common.loading') : t('nav.logout')}</span></button>
         </div>
       </aside>
@@ -102,7 +111,7 @@ export default function AppShell() {
           <LanguageSwitch/>
         </header>
         <main id="main-content" className="main-content" tabIndex={-1}><Outlet/></main>
-        <footer className="app-footer"><span>Mezd Panel</span><span>VLESS management, made simple.</span></footer>
+        <footer className="app-footer"><span>Mezd Panel</span><span>{t('app.footer')}</span></footer>
       </div>
     </div>
   );

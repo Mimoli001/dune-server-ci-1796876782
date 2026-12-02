@@ -10,6 +10,7 @@ pub struct AppState {
     pub xray: Arc<dyn XrayService>,
     pub login_limiter: Arc<RateLimiter>,
     pub link_limiter: Arc<RateLimiter>,
+    pub password_semaphore: Arc<tokio::sync::Semaphore>,
     pub telegram: TelegramClient,
     pub ai: AiService,
 }
@@ -33,6 +34,7 @@ impl AppState {
             xray,
             login_limiter: Arc::new(RateLimiter::default()),
             link_limiter: Arc::new(RateLimiter::default()),
+            password_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             telegram,
             ai,
         })

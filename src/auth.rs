@@ -145,3 +145,20 @@ pub async fn revoke_user_sessions(pool: &PgPool, user_id: Uuid) -> AppResult<()>
         .await?;
     Ok(())
 }
+
+/// Change credentials and revoke every existing session atomically. A failed
+/// revocation must never leave a new password alongside still-valid old sessions.
+pub async fn update_password_and_revoke_sessions(pool: &PgPool, user_id: Uuid, password_hash: String) -> AppResult<()> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("UPDATE users SET password_hash=$2 WHERE id=$1")
+        .bind(user_id)
+        .bind(password_hash)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("UPDATE sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}

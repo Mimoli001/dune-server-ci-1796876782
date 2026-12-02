@@ -40,12 +40,17 @@ make_work_dir
 PAYLOAD=$WORK_DIR/payload
 mkdir -m 0700 "$PAYLOAD"
 ARTIFACT_COMPLETE=0
+CREATION_STAGE=initialization
 
 cleanup() {
-    local rc=$?
+    local rc=$? failure_stage
     trap - EXIT
+    failure_stage=$CREATION_STAGE
     if [ "$WRITERS_STOPPED" -eq 1 ]; then
-        restart_writers || rc=1
+        if ! restart_writers; then
+            rc=1
+            failure_stage=service_restart
+        fi
     fi
     rm -rf -- "$WORK_DIR"
     if [ "$ARTIFACT_COMPLETE" -eq 1 ]; then
@@ -54,16 +59,19 @@ cleanup() {
         if [ "$rc" -eq 0 ]; then
             record_checkpoint success "$(basename -- "$ARCHIVE")" production "panel=$PANEL_VERSION schema=$SCHEMA_VERSION"
         else
+            record_checkpoint failed "$(basename -- "$ARCHIVE")" production "stage=$failure_stage"
             log "Checkpoint is complete, but service restart needs attention"
         fi
     else
         rm -f -- "$ARCHIVE" "$ARCHIVE.sha256"
+        record_checkpoint failed "$(basename -- "$ARCHIVE")" production "stage=$failure_stage"
         log "Checkpoint failed; incomplete artifacts were removed"
     fi
     exit "$rc"
 }
 trap cleanup EXIT
 
+CREATION_STAGE=inspect_images
 XUI_CONTAINER=$("${COMPOSE[@]}" ps -q 3x-ui)
 [ -n "$XUI_CONTAINER" ] || die "The 3x-ui container does not exist"
 XUI_IMAGE_REFERENCE=$(docker inspect --format '{{.Config.Image}}' "$XUI_CONTAINER")
@@ -73,14 +81,25 @@ POSTGRES_IMAGE_REFERENCE=$(docker inspect --format '{{.Config.Image}}' "$POSTGRE
 BACKEND_CONTAINER=$("${COMPOSE[@]}" ps -q backend)
 BACKEND_IMAGE_REFERENCE=$(docker inspect --format '{{.Config.Image}}' "$BACKEND_CONTAINER")
 PANEL_VERSION=$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/Cargo.toml")
-SCHEMA_VERSION=4
 
+CREATION_STAGE=stop_writers
 stop_writers
+CREATION_STAGE=read_schema_version
+log "Reading the applied PostgreSQL schema version"
+SCHEMA_VERSION=$("${COMPOSE[@]}" exec -T postgres sh -c \
+    'psql --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" --no-psqlrc --tuples-only --no-align --command="SELECT COALESCE(MAX(version), 0) FROM schema_migrations"' \
+    | tr -d '\r\n')
+if [[ ! $SCHEMA_VERSION =~ ^[1-9][0-9]{0,18}$ ]]; then
+    die "Could not determine a valid applied schema version from schema_migrations"
+fi
+
+CREATION_STAGE=dump_postgres
 log "Dumping PostgreSQL in custom format"
 "${COMPOSE[@]}" exec -T postgres sh -c \
     'exec pg_dump --format=custom --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
     > "$PAYLOAD/postgres.dump"
 
+CREATION_STAGE=backup_xui
 log "Creating a consistent 3x-ui SQLite backup through SQLite's backup API"
 docker cp --quiet "$XUI_CONTAINER:/etc/x-ui" "$WORK_DIR/xui-data"
 python3 - "$WORK_DIR/xui-data/x-ui.db" "$PAYLOAD/x-ui.db" <<'PY'
@@ -95,9 +114,11 @@ source.close()
 PY
 chmod 0600 "$PAYLOAD/postgres.dump" "$PAYLOAD/x-ui.db"
 
+CREATION_STAGE=read_server_metadata
 POSTGRES_DB_NAME=$("${COMPOSE[@]}" exec -T postgres sh -c 'printf %s "$POSTGRES_DB"')
 POSTGRES_SERVER_VERSION=$("${COMPOSE[@]}" exec -T postgres sh -c \
     'psql --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" --no-psqlrc --tuples-only --no-align --command="SHOW server_version"' | tr -d '\r\n')
+CREATION_STAGE=write_metadata
 cat > "$PAYLOAD/metadata.txt" <<METADATA
 format_version=1
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -114,22 +135,27 @@ schema_version=$SCHEMA_VERSION
 encryption=gpg-symmetric-AES256
 METADATA
 chmod 0600 "$PAYLOAD/metadata.txt"
+CREATION_STAGE=checksum_payload
 (
     cd "$PAYLOAD"
     sha256sum postgres.dump x-ui.db metadata.txt > SHA256SUMS
 )
 
+CREATION_STAGE=compress_payload
 tar -C "$PAYLOAD" --sort=name --owner=0 --group=0 --numeric-owner \
     -czf "$WORK_DIR/payload.tar.gz" SHA256SUMS metadata.txt postgres.dump x-ui.db
+CREATION_STAGE=encrypt_payload
 log "Encrypting checkpoint with GPG AES-256"
 gpg --batch --yes --pinentry-mode loopback \
     --passphrase-file "$BACKUP_PASSPHRASE_FILE" \
     --symmetric --cipher-algo AES256 --compress-algo none \
     --output "$ARCHIVE" "$WORK_DIR/payload.tar.gz"
 chmod 0600 "$ARCHIVE"
+CREATION_STAGE=checksum_artifact
 (
     cd "$OUTPUT_DIR"
     sha256sum "$(basename -- "$ARCHIVE")" > "$(basename -- "$ARCHIVE").sha256"
 )
 chmod 0600 "$ARCHIVE.sha256"
 ARTIFACT_COMPLETE=1
+CREATION_STAGE=complete

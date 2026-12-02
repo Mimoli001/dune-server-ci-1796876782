@@ -87,9 +87,21 @@ restart_writers() {
 
 record_checkpoint() {
     local status=$1 snapshot=$2 kind=${3:-production} id detail
+    case "$status" in
+        success|failed) ;;
+        *) log "WARNING: refusing to record an invalid checkpoint status"; return 0 ;;
+    esac
+    case "$kind" in
+        production|production-restore) ;;
+        *) log "WARNING: refusing to record an invalid checkpoint kind"; return 0 ;;
+    esac
     id=$(python3 -c 'import uuid; print(uuid.uuid4())')
     snapshot=$(printf '%s' "$snapshot" | sed 's/[^A-Za-z0-9_.-]/_/g')
-    detail=$(printf '%s' "${4:-}" | sed "s/'/_/g")
+    snapshot=${snapshot:0:255}
+    # Details are operator-controlled stage identifiers, never raw errors. Keep
+    # the SQL-interpolated value on a strict allowlist even if callers change.
+    detail=$(printf '%s' "${4:-}" | sed 's/[^A-Za-z0-9_.=:+, -]/_/g')
+    detail=${detail:0:512}
     "${COMPOSE[@]}" exec -T postgres sh -c \
         "psql --username=\"\$POSTGRES_USER\" --dbname=\"\$POSTGRES_DB\" --no-psqlrc --tuples-only --no-align --command=\"INSERT INTO checkpoints(id,kind,status,snapshot_id,detail,completed_at) VALUES('$id','$kind','$status','$snapshot','$detail',now())\"" \
         || log "WARNING: could not record checkpoint status in the panel"

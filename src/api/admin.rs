@@ -1,3 +1,4 @@
+use super::ApiJson;
 use crate::{
     auth::{self, find_user},
     domain::{
@@ -33,7 +34,7 @@ pub async fn list_users(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 pub async fn create_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<CreateUserRequest>,
+    ApiJson(request): ApiJson<CreateUserRequest>,
 ) -> AppResult<Json<Value>> {
     let actor = admin(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &actor)?;
@@ -70,7 +71,17 @@ pub async fn create_user(
         .bind(id)
         .execute(&mut *transaction)
         .await?;
-    state.xray.sync_user(&user, &identity).await?;
+    if let Err(error) = state.xray.sync_user(&user, &identity).await {
+        // The upstream may have applied the mutation before a timeout or malformed
+        // response. Best-effort deletion/disabled tombstoning prevents an orphan
+        // enabled UUID even though the local transaction is rolled back.
+        if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
+            tracing::error!(%compensation_error,user_id=%id,"upstream client compensation failed; incident recorded");
+            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
+                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+        }
+        return Err(error);
+    }
     if let Err(error) = transaction.commit().await {
         if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
             tracing::error!(%compensation_error,user_id=%id,"upstream client compensation failed; incident recorded");
@@ -97,7 +108,7 @@ pub async fn update_user(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(request): Json<UpdateUserRequest>,
+    ApiJson(request): ApiJson<UpdateUserRequest>,
 ) -> AppResult<Json<Value>> {
     let actor = admin(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &actor)?;
@@ -130,11 +141,24 @@ pub async fn update_user(
         "UPDATE users SET quota_bytes=COALESCE($2,quota_bytes),expires_at=COALESCE($3,expires_at),enabled=COALESCE($4,enabled),language=COALESCE($5,language) WHERE id=$1 AND role='user' RETURNING *"
     ).bind(id).bind(request.quota_bytes).bind(request.expires_at).bind(request.enabled).bind(request.language).fetch_one(&mut *transaction).await?;
     let identity = subscription::identity_for_user(&state.pool, id).await?;
+    let mut compensation_user = existing.clone();
+    compensation_user.enabled = existing.enabled && user.enabled;
     if let Err(error) = state.xray.sync_user(&user, &identity).await {
-        let _ = state.xray.sync_user(&existing, &identity).await;
+        if let Err(compensation_error) = state.xray.sync_user(&compensation_user, &identity).await {
+            tracing::error!(%compensation_error,user_id=%id,"upstream update compensation failed; incident recorded");
+            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
+                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"expected_enabled":existing.enabled})).execute(&state.pool).await;
+        }
         return Err(error);
     }
-    transaction.commit().await?;
+    if let Err(error) = transaction.commit().await {
+        if let Err(compensation_error) = state.xray.sync_user(&compensation_user, &identity).await {
+            tracing::error!(%compensation_error,user_id=%id,"upstream commit compensation failed; incident recorded");
+            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
+                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"expected_enabled":existing.enabled})).execute(&state.pool).await;
+        }
+        return Err(AppError::Database(error));
+    }
     if !user.enabled {
         auth::revoke_user_sessions(&state.pool, id).await?;
     }
@@ -160,7 +184,10 @@ pub async fn delete_user(
         .await?
         .ok_or(AppError::NotFound)?;
     let identity = subscription::identity_for_user(&state.pool, id).await?;
-    state.xray.delete_user(&user, &identity).await?;
+    if let Err(error) = state.xray.delete_user(&user, &identity).await {
+        let _ = state.xray.sync_user(&user, &identity).await;
+        return Err(error);
+    }
     if let Err(error) = sqlx::query("DELETE FROM users WHERE id=$1 AND role='user'")
         .bind(id)
         .execute(&mut *transaction)
@@ -169,7 +196,10 @@ pub async fn delete_user(
         let _ = state.xray.sync_user(&user, &identity).await;
         return Err(AppError::Database(error));
     }
-    transaction.commit().await?;
+    if let Err(error) = transaction.commit().await {
+        let _ = state.xray.delete_user(&user, &identity).await;
+        return Err(AppError::Database(error));
+    }
     write_audit(&state.pool, actor.user.id, "user.delete", Some(id), json!({})).await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -182,18 +212,13 @@ pub async fn reset_password(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(request): Json<ResetPasswordRequest>,
+    ApiJson(request): ApiJson<ResetPasswordRequest>,
 ) -> AppResult<Json<Value>> {
     let actor = admin(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &actor)?;
     ensure_regular_user(&state.pool, id).await?;
     let hash = hash_password(&request.new_password)?;
-    sqlx::query("UPDATE users SET password_hash=$2 WHERE id=$1")
-        .bind(id)
-        .bind(hash)
-        .execute(&state.pool)
-        .await?;
-    auth::revoke_user_sessions(&state.pool, id).await?;
+    auth::update_password_and_revoke_sessions(&state.pool, id, hash).await?;
     write_audit(&state.pool, actor.user.id, "user.password_reset", Some(id), json!({})).await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -229,17 +254,27 @@ async fn set_enabled(state: Arc<AppState>, id: Uuid, headers: HeaderMap, enabled
         return Err(AppError::Conflict("user has expired or exhausted its quota".into()));
     }
     let identity = subscription::identity_for_user(&state.pool, id).await?;
-    state.xray.set_enabled(&user, &identity, enabled).await?;
+    if let Err(error) = state.xray.set_enabled(&user, &identity, enabled).await {
+        if let Err(compensation_error) = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await {
+            tracing::error!(%compensation_error,user_id=%id,"upstream enable-state compensation failed; incident recorded");
+            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
+                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"expected_enabled":user.enabled})).execute(&state.pool).await;
+        }
+        return Err(error);
+    }
     if let Err(error) = sqlx::query("UPDATE users SET enabled=$2 WHERE id=$1")
         .bind(id)
         .bind(enabled)
         .execute(&mut *transaction)
         .await
     {
-        let _ = state.xray.set_enabled(&user, &identity, user.enabled).await;
+        let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
         return Err(AppError::Database(error));
     }
-    transaction.commit().await?;
+    if let Err(error) = transaction.commit().await {
+        let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+        return Err(AppError::Database(error));
+    }
     if !enabled {
         auth::revoke_user_sessions(&state.pool, id).await?;
     }
@@ -284,8 +319,8 @@ pub async fn reset_traffic(
 
 pub async fn overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> AppResult<Json<Value>> {
     admin(&state, &headers).await?;
-    let counts = sqlx::query_as::<_, (i64,i64,i64,i64,Option<i64>)>(
-        "SELECT count(*),count(*) FILTER(WHERE enabled AND expires_at>now() AND (quota_bytes=0 OR used_bytes<quota_bytes)),count(*) FILTER(WHERE expires_at<=now()),count(*) FILTER(WHERE expires_at>now() AND quota_bytes>0 AND used_bytes>=quota_bytes),sum(used_bytes)::bigint FROM users WHERE role='user'"
+    let counts = sqlx::query_as::<_, (i64,i64,i64,i64,i64,Option<i64>)>(
+        "SELECT count(*),count(*) FILTER(WHERE enabled AND expires_at>now() AND (quota_bytes=0 OR used_bytes<quota_bytes)),count(*) FILTER(WHERE expires_at<=now()),count(*) FILTER(WHERE expires_at>now() AND quota_bytes>0 AND used_bytes>=quota_bytes),count(*) FILTER(WHERE NOT enabled AND expires_at>now() AND (quota_bytes=0 OR used_bytes<quota_bytes)),sum(used_bytes)::bigint FROM users WHERE role='user'"
     ).fetch_one(&state.pool).await?;
     let active_tunnel = tunnel::active(&state.pool).await?;
     let checkpoint = sqlx::query_as::<_, (chrono::DateTime<Utc>, String)>(
@@ -295,7 +330,8 @@ pub async fn overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     .await?;
     Ok(Json(json!({
         "users_total":counts.0,"users_active":counts.1,"users_expired":counts.2,"users_exhausted":counts.3,
-        "bytes_total":counts.4.unwrap_or(0),"tunnel":active_tunnel,
+        "users_disabled":counts.4,
+        "bytes_total":counts.5.unwrap_or(0),"tunnel":active_tunnel,
         "checkpoint":checkpoint.map(|c|json!({"last_success_at":c.0,"status":c.1})),
         "system":system_status(),
         "database_pool":{"size":state.pool.size(),"idle":state.pool.num_idle()},
@@ -358,7 +394,7 @@ pub async fn audit(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Ap
 pub async fn ingest_tunnel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<TunnelIngestRequest>,
+    ApiJson(request): ApiJson<TunnelIngestRequest>,
 ) -> AppResult<Json<Value>> {
     tunnel::authorize_ingest(
         &state,

@@ -76,7 +76,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       ? data.message || (typeof data.error === 'object' ? data.error?.message : data.error) || data.detail
       : undefined;
     const message = apiMessage || `Request failed (${response.status})`;
-    if (response.status === 401 && path !== '/auth/login') {
+    if (response.status === 401 && path !== '/auth/login' && path !== '/auth/me') {
       window.dispatchEvent(new Event('mezd:unauthorized'));
     }
     throw new ApiError(message, response.status, payload);
@@ -98,10 +98,10 @@ export const api = {
     logout: async () => {
       try {
         await request<void>('/auth/logout', { method: 'POST' });
-      } catch (error) {
-        if (!(error instanceof ApiError && error.status === 401)) throw error;
-      } finally {
         setCsrfToken('');
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) setCsrfToken('');
+        else throw error;
       }
     },
     password: (current_password: string, new_password: string) => request<void>('/auth/password', {
@@ -116,7 +116,7 @@ export const api = {
       return result.domains || [];
     },
     language: (language: Language) => request<void>('/me/language', { method: 'POST', body: { language } }),
-    telegramInfo: () => request<{ bot_username: string; deep_link: string | null }>('/me/telegram/info'),
+    telegramInfo: () => request<{ available: boolean; bot_username: string; deep_link: string | null }>('/me/telegram/info'),
     linkTelegram: (telegram_id: number) => request<void>('/me/telegram/link', {
       method: 'POST', body: { telegram_id },
     }),

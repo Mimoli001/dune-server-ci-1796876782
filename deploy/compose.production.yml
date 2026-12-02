@@ -41,7 +41,7 @@ services:
       DIRECT_HOST: ${DIRECT_HOST:-go.mezd.ir}
       TUNNEL_UPSTREAM_HOST: ${TUNNEL_UPSTREAM_HOST:-t.go.mezd.ir}
       DEFAULT_WS_PATH: ${DEFAULT_WS_PATH:-/ws}
-      SUBSCRIPTION_TTL_SECONDS: ${SUBSCRIPTION_TTL_SECONDS:-300}
+      SUBSCRIPTION_TTL_SECONDS: ${SUBSCRIPTION_TTL_SECONDS:-3600}
       TUNNEL_INGEST_SECRET_FILE: /run/secrets/tunnel_ingest_secret
       TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
       TELEGRAM_WEBHOOK_SECRET_FILE: /run/secrets/telegram_webhook_secret
@@ -51,6 +51,7 @@ services:
       AI_ASSISTANT_ENABLED: ${AI_ASSISTANT_ENABLED:-false}
       AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-90}
       AI_WORKDIR: /app/ai-sandbox
+      XRAY_ACCESS_LOG_PATH: ${XRAY_ACCESS_LOG_PATH:-}
       AI_MODEL_9ROUTER_1: ${AI_MODEL_9ROUTER_1:-}
       AI_MODEL_9ROUTER_2: ${AI_MODEL_9ROUTER_2:-}
       AI_MODEL_9ROUTER_3: ${AI_MODEL_9ROUTER_3:-}
@@ -90,6 +91,7 @@ services:
       - opencode_config:/home/node/.config/opencode
       - opencode_cache:/home/node/.cache
       - router_data:/home/node/.9router
+      - xray_logs:/var/log/xray:ro
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m,mode=1777
@@ -169,6 +171,7 @@ services:
       XUI_ENABLE_FAIL2BAN: "false"
     volumes:
       - xui_data:/etc/x-ui
+      - xray_logs:/var/log/xray
     # Loopback only. Forward this port over SSH for initial panel administration.
     ports:
       - "${XUI_ADMIN_BIND:-127.0.0.1:2053}:2053"
@@ -248,6 +251,7 @@ volumes:
   opencode_config:
   opencode_cache:
   router_data:
+  xray_logs:
 
 secrets:
   postgres_password:

@@ -7,15 +7,19 @@ import { useLanguage } from '../context/LanguageContext';
 import { useRemoteData } from '../hooks/useRemoteData';
 import { api } from '../lib/api';
 import { clampPercent, formatBytes, formatDate, formatNumber } from '../lib/format';
+import { hasServiceIdentity } from '../lib/access';
+import { useMinuteTicker } from '../hooks/useMinuteTicker';
 
 export default function OverviewPage() {
   const { user } = useAuth();
   const { t, language } = useLanguage();
   const { data: usage, error, loading, reload } = useRemoteData(api.me.usage);
   const domains = useRemoteData(api.me.domains);
+  const now = useMinuteTicker();
   const reloadAll = () => { reload(); domains.reload(); };
   if (!user) return null;
 
+  const serviceIdentity = hasServiceIdentity(user);
   const summary = usage?.summary;
   const quota = summary?.quota_bytes ?? user.quota_bytes;
   const used = summary?.used_bytes ?? user.used_bytes;
@@ -23,7 +27,7 @@ export default function OverviewPage() {
   const expiresAt = summary?.expires_at ?? user.expires_at;
   const percent = clampPercent(used, quota);
   const expiryTime = expiresAt ? new Date(expiresAt).getTime() : null;
-  const millisecondsLeft = expiryTime ? Math.max(0, expiryTime - Date.now()) : null;
+  const millisecondsLeft = expiryTime ? Math.max(0, expiryTime - now) : null;
   const daysLeft = millisecondsLeft === null ? null : Math.ceil(millisecondsLeft / 86_400_000);
   const expired = millisecondsLeft === 0;
   const exhausted = quota > 0 && used >= quota;
@@ -40,13 +44,13 @@ export default function OverviewPage() {
       {error ? <Card><ErrorState error={error} onRetry={reload}/></Card> : loading && !usage ? <div className="stats-grid"><Card><LoadingBlock rows={2}/></Card><Card><LoadingBlock rows={2}/></Card></div> : <>
         <div className="stats-grid overview-stats">
           <Card className="stat-card time-card"><div className="stat-card-top"><span className="stat-icon mint"><Icon name="clock"/></span><Badge tone={serviceStatus === 'active' ? 'success' : 'danger'}>{t(`common.${serviceStatus}`)}</Badge></div><p>{t('overview.remainingTime')}</p><strong className="stat-value">{timeLabel}</strong><span className="stat-meta">{expiresAt ? t('overview.expiresOn', { date: formatDate(expiresAt, language) }) : t('overview.unlimited')}</span><div className="stat-decoration"><Icon name="clock" size={100}/></div></Card>
-          <Card className="stat-card quota-card"><div className="stat-card-top"><span className="stat-icon violet"><Icon name="database"/></span><span className="usage-percent">{formatNumber(Math.round(percent), language)}%</span></div><div className="quota-content"><div><p>{t('overview.dataLeft')}</p><strong className="stat-value">{quota > 0 ? formatBytes(remaining, language) : '∞'}</strong><span className="stat-meta">{quota > 0 ? t('overview.of', { total: formatBytes(quota, language) }) : t('overview.unlimited')}</span></div><div className="mini-ring" style={{ '--progress': `${percent * 3.6}deg` } as React.CSSProperties}><span>{formatNumber(Math.round(percent), language)}<small>%</small></span></div></div><ProgressBar value={percent} label={t('overview.usage')} tone={percent >= 100 ? 'danger' : percent >= 85 ? 'warning' : undefined}/></Card>
+          <Card className="stat-card quota-card"><div className="stat-card-top"><span className="stat-icon violet"><Icon name="database"/></span><span className="usage-percent">{formatNumber(Math.round(percent), language)}%</span></div><div className="quota-content"><div><p>{t('overview.dataLeft')}</p><strong className="stat-value">{quota > 0 ? formatBytes(remaining, language) : '∞'}</strong><span className="stat-meta">{quota > 0 ? t('overview.of', { total: formatBytes(quota, language) }) : t('overview.unlimitedData')}</span></div><div className="mini-ring" style={{ '--progress': `${percent * 3.6}deg` } as React.CSSProperties}><span>{formatNumber(Math.round(percent), language)}<small>%</small></span></div></div><ProgressBar value={percent} label={t('overview.usage')} tone={percent >= 100 ? 'danger' : percent >= 85 ? 'warning' : undefined}/></Card>
         </div>
         <div className="overview-content-grid">
           <Card className="usage-card"><div className="card-header"><div><h2>{t('overview.usage')}</h2><p>{t('overview.usageSubtitle')}</p></div><div className="chart-legend"><span className="download">{t('overview.download')}</span><span className="upload">{t('overview.upload')}</span></div></div>{usage?.samples.length ? <UsageChart samples={usage.samples}/> : <EmptyState icon="activity" title={t('overview.noUsage')} text={t('overview.noUsageText')}/>}</Card>
           <div className="overview-side">
-            <Card className="quick-start-card"><span className="quick-icon"><Icon name="link"/></span><h2>{t('overview.quickStart')}</h2><p>{t('overview.quickStartText')}</p><Link className="button button-secondary button-md" to="/configs">{t('overview.viewConfigs')}<Icon name="arrow" size={17}/></Link></Card>
-            <Card className="total-usage-card"><span className="stat-icon blue"><Icon name="activity"/></span><div><p>{t('overview.totalUsed')}</p><strong>{formatBytes(used, language)}</strong><span>{quota > 0 ? t('overview.used', { percent: formatNumber(Math.round(percent), language) }) : t('overview.unlimited')}</span></div></Card>
+            {serviceIdentity && <Card className="quick-start-card"><span className="quick-icon"><Icon name="link"/></span><h2>{t('overview.quickStart')}</h2><p>{t('overview.quickStartText')}</p><Link className="button button-secondary button-md" to="/configs">{t('overview.viewConfigs')}<Icon name="arrow" size={17}/></Link></Card>}
+            <Card className="total-usage-card"><span className="stat-icon blue"><Icon name="activity"/></span><div><p>{t('overview.totalUsed')}</p><strong>{formatBytes(used, language)}</strong><span>{quota > 0 ? t('overview.used', { percent: formatNumber(Math.round(percent), language) }) : t('overview.unlimitedData')}</span></div></Card>
           </div>
         </div>
         {domains.error && <Notice tone="warning">{t('overview.domainError')} <Button variant="secondary" size="sm" onClick={domains.reload}>{t('common.retry')}</Button></Notice>}

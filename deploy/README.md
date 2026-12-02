@@ -27,7 +27,7 @@ The backend runs as UID/GID 1000 with a read-only root filesystem. The upstream 
 
 ## Files
 
-- `compose.production.yml`: pinned images, private networks, healthchecks, persistent volumes, file-based secrets, log rotation, and restart policies.
+- `compose.production.yml`: version-pinned images (3x-ui is also digest-pinned), private networks, healthchecks, persistent volumes, file-based secrets, log rotation, and restart policies.
 - `../Dockerfile`: root-Cargo build with migrations, prompts, seed data and a pinned OpenCode CLI. The frontend build uses `web/Dockerfile`.
 - `caddy/Caddyfile`: panel/API/subscription routing and direct/tunnel Xray routing without path rewrites.
 - `.env.production.example`: non-secret configuration placeholders.
@@ -38,7 +38,7 @@ The backend runs as UID/GID 1000 with a read-only root filesystem. The upstream 
 
 ## 1. Prerequisites and DNS
 
-Install Docker Engine with Compose v2 on the production host. Backups additionally require host-side `gpg`, `tar`, `sha256sum`, and standard GNU utilities. The domain updater requires `curl` and Python 3. The tunnel runner requires `cloudflared`, `curl`, Python 3, and `flock`.
+Install Docker Engine with Compose v2 on the production host. Backups additionally require host-side `gpg`, `tar`, `sha256sum`, Python 3, and standard GNU utilities. The domain updater requires `curl` and Python 3. The tunnel runner requires `cloudflared`, `curl`, Python 3, and `flock`.
 
 Create DNS records for:
 
@@ -209,12 +209,12 @@ BACKUP_PASSPHRASE_FILE=/secure/path/mezd-backup-passphrase \
 The script:
 
 1. records which writers were running and stops backend and 3x-ui, leaving PostgreSQL running;
-2. creates a PostgreSQL custom-format dump and a consistent SQLite backup of `/etc/x-ui/x-ui.db` through SQLite's backup API, including any committed WAL content;
-3. records the PostgreSQL server/image and 3x-ui image versions, then writes SHA-256 checksums for both databases and metadata;
+2. reads the actual `MAX(schema_migrations.version)` and creates a PostgreSQL custom-format dump plus a consistent SQLite backup of `/etc/x-ui/x-ui.db` through SQLite's backup API, including any committed WAL content;
+3. records the derived schema, PostgreSQL server/image and 3x-ui image versions, then writes SHA-256 checksums for both databases and metadata;
 4. tar/gzip-compresses the payload and encrypts it using GPG symmetric AES-256 with the passphrase read from a file;
 5. writes a separate SHA-256 checksum for the encrypted `.tar.gz.gpg` artifact and restarts previously running writers.
 
-This causes a short outage and provides a write-consistent snapshot of the two databases. Plaintext exists temporarily in a mode-0700 host temporary directory and is removed afterward; choose `TMPDIR` on protected storage. Copy the encrypted archive and checksum offsite, and retain multiple generations. This is not PostgreSQL point-in-time recovery.
+This causes a short outage and provides a write-consistent snapshot of the two databases. Plaintext exists temporarily in a mode-0700 host temporary directory and is removed afterward; choose `TMPDIR` on protected storage. Successful and failed creation attempts are recorded in the panel on a best-effort basis; failure details contain only a sanitized stage name, not raw errors or credentials. Copy the encrypted archive and checksum offsite, and retain multiple generations. This is not PostgreSQL point-in-time recovery.
 
 Set `COMPOSE_FILE` and `COMPOSE_ENV_FILE` if the default production paths are not used. Both scripts load configuration through Compose rather than echoing database credentials.
 
@@ -227,9 +227,11 @@ BACKUP_PASSPHRASE_FILE=/secure/path/mezd-backup-passphrase \
   scripts/checkpoint-restore.sh /var/backups/mezd/mezd-checkpoint-TIMESTAMP.tar.gz.gpg
 ```
 
-Type `RESTORE` at the prompt. `--yes` is available only for deliberate automation. The script verifies the encrypted-artifact sidecar when present, rejects unsafe/unexpected archive entries, and always verifies internal checksums before stopping writers. It then recreates PostgreSQL, restores the dump, replaces `x-ui.db`, and removes stale SQLite WAL/SHM files. Previously running backend and 3x-ui services start only after a successful restore. If restore fails, they intentionally remain stopped for investigation.
+Type `RESTORE` at the prompt. `--yes` is available only for deliberate automation. The script verifies the encrypted-artifact sidecar when present and always verifies internal checksums before stopping writers. Before extraction it requires exactly the four expected regular, non-sparse files, rejects links, devices, duplicates, unexpected/traversal paths, extra entries, and payloads over the per-file or 16-GiB total uncompressed limits. It also validates the metadata schema as an integer and rejects versions above the script's explicit supported ceiling (5).
 
-Afterward, check Compose health, sign in, verify users and Xray inbound IDs/UUIDs, and test direct and tunnel subscriptions. Rotate credentials if the recovery event involved disclosure.
+The restore recreates PostgreSQL, restores the dump, replaces `x-ui.db`, and removes stale SQLite WAL/SHM files. Previously running backend and 3x-ui services start only after a successful data restore. The script then waits for PostgreSQL and those restarted writers to report Docker health before recording or reporting success (default timeout 180 seconds, poll interval 2 seconds; override with `RESTORE_HEALTH_TIMEOUT_SECONDS` and `RESTORE_HEALTH_INTERVAL_SECONDS`). If the data restore itself fails, writers intentionally remain stopped. If data was written but startup or health verification fails, the script records a sanitized failed event, exits nonzero and requires investigation; it does not claim a healthy restore.
+
+Afterward, sign in, verify users and Xray inbound IDs/UUIDs, and test direct and tunnel subscriptions. A healthy container check is not an application-level recovery drill. Rotate credentials if the recovery event involved disclosure.
 
 ### Disaster recovery on a new host
 
@@ -253,6 +255,8 @@ scripts/update-top-domains.sh /secure/shared/data/top-1000-domains.txt
 The updater downloads only over HTTPS, validates exactly 1,000 ordered unique rank/domain rows and domain syntax, and atomically replaces its output. It can also write checksum and source metadata.
 
 The backend's versioned source is `seed/top-sites.csv` (rank,domain), imported idempotently at boot. The initial seed already contains 1,000 Tranco rows. Refresh it with `scripts/update-top-sites.sh` and review the diff. Updating the separate `deploy/data/` output from the alternative updater has no runtime effect.
+
+Domain-connection collection is off until logging is configured. Configure Xray's access log as `/var/log/xray/access.log`, enable SNI/HTTP sniffing on the reviewed inbound, and set `XRAY_ACCESS_LOG_PATH=/var/log/xray/access.log`. Compose shares `xray_logs` with 3x-ui read/write and the backend read-only; the worker retries while the file is absent and follows rotation. Standard 3x-ui does **not** provide exact per-user/per-domain bytes. Only recognized top-site connection events with an exposed domain are stored; full URLs, payloads and invented byte counts are never recorded.
 
 ## 8. Operations and upgrades
 

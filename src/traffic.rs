@@ -6,7 +6,11 @@ use crate::{
 use futures::{stream, StreamExt};
 use regex::Regex;
 use sqlx::PgPool;
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, LazyLock},
+};
 
 pub async fn sync_all(state: &Arc<AppState>) -> AppResult<()> {
     sync_counters(state).await?;
@@ -45,6 +49,12 @@ async fn sync_one(state: &AppState, user: &UserRecord, identity: &ServiceIdentit
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(user.id.to_string())
         .execute(&mut *transaction)
+        .await?;
+    // Quota, usage and enabled state may have changed while this request waited
+    // for the per-user lock. Never calculate warnings from the stale snapshot.
+    let user = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id=$1 FOR UPDATE")
+        .bind(user.id)
+        .fetch_one(&mut *transaction)
         .await?;
     let current = state.xray.traffic(identity).await?;
     let previous = sqlx::query_as::<_, (i64, i64, bool)>(
@@ -127,7 +137,16 @@ async fn disable_for_limit(state: &AppState, user: &UserRecord) -> AppResult<()>
         return Ok(());
     }
     let identity = crate::subscription::identity_for_user(&state.pool, user.id).await?;
-    state.xray.set_enabled(&user, &identity, false).await?;
+    if let Err(error) = state.xray.set_enabled(&user, &identity, false).await {
+        // Disabling is fail-closed: retry the safe state rather than restoring
+        // the previously enabled client after an ambiguous upstream response.
+        if let Err(compensation_error) = state.xray.set_enabled(&user, &identity, false).await {
+            tracing::error!(%compensation_error,user_id=%user.id,"upstream limit-disable compensation failed; incident recorded");
+            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
+                .bind(uuid::Uuid::new_v4()).bind(serde_json::json!({"user_id":user.id,"expected_enabled":false})).execute(&state.pool).await;
+        }
+        return Err(error);
+    }
     sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
         .bind(user.id)
         .execute(&mut *transaction)
@@ -168,12 +187,46 @@ pub async fn record_domain_event(pool: &PgPool, user_id: uuid::Uuid, domain: &st
         return Ok(false);
     };
     let result = sqlx::query(
-        "INSERT INTO domain_usage_hourly (user_id,bucket,domain,connections,observed_bytes) SELECT $1,date_trunc('hour',now()),$2,1,NULL WHERE EXISTS (SELECT 1 FROM top_sites WHERE domain=$2 AND enabled=true) ON CONFLICT(user_id,bucket,domain) DO UPDATE SET connections=domain_usage_hourly.connections+1"
+        "INSERT INTO domain_usage_hourly (user_id,bucket,domain,connections,observed_bytes) SELECT $1,date_trunc('hour',now()),$2,1,NULL WHERE EXISTS (SELECT 1 FROM top_sites WHERE domain=$2 AND enabled=true) AND EXISTS(SELECT 1 FROM users WHERE id=$1) ON CONFLICT(user_id,bucket,domain) DO UPDATE SET connections=domain_usage_hourly.connections+1"
     ).bind(user_id).bind(domain).execute(pool).await?;
     Ok(result.rows_affected() == 1)
 }
 
-fn normalize_domain(value: &str) -> Option<String> {
+/// Store a bounded batch of already grouped access-log events with one query.
+/// Unknown or disabled domains are filtered by the top_sites join, and duplicate
+/// hourly keys are aggregated rather than counted as byte traffic.
+pub async fn record_domain_events(pool: &PgPool, events: &HashMap<(uuid::Uuid, String), i64>) -> AppResult<u64> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let mut normalized = HashMap::new();
+    for ((user_id, domain), connections) in events {
+        if let Some(domain) = normalize_domain(domain) {
+            if *connections > 0 {
+                let total = normalized.entry((*user_id, domain)).or_insert(0_i64);
+                *total = total.saturating_add(*connections);
+            }
+        }
+    }
+    let events = normalized
+        .into_iter()
+        .map(|((user_id, domain), connections)| (user_id, domain, connections))
+        .collect::<Vec<_>>();
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "INSERT INTO domain_usage_hourly(user_id,bucket,domain,connections,observed_bytes) SELECT v.user_id,date_trunc('hour',now()),v.domain,v.connections,NULL FROM (",
+    );
+    builder.push_values(events, |mut row, (user_id, domain, connections)| {
+        row.push_bind(user_id).push_bind(domain).push_bind(connections);
+    });
+    builder.push(") AS v(user_id,domain,connections) JOIN top_sites s ON s.domain=v.domain AND s.enabled=true JOIN users u ON u.id=v.user_id ON CONFLICT(user_id,bucket,domain) DO UPDATE SET connections=domain_usage_hourly.connections+EXCLUDED.connections");
+    let result = builder.build().execute(pool).await?;
+    Ok(result.rows_affected())
+}
+
+pub fn normalize_domain(value: &str) -> Option<String> {
     let domain = value.trim().trim_end_matches('.').to_ascii_lowercase();
     if domain.is_empty()
         || domain.len() > 253
@@ -197,9 +250,13 @@ pub struct AccessEvent {
     pub domain: String,
 }
 
+static ACCESS_LOG_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"accepted\s+(?:tcp|udp):([a-zA-Z0-9.-]+):\d+.*?\bemail:\s*(\S+)")
+        .expect("the access log regular expression is valid")
+});
+
 pub fn parse_access_log(line: &str) -> Option<AccessEvent> {
-    let pattern = Regex::new(r"accepted\s+(?:tcp|udp):([a-zA-Z0-9.-]+):\d+.*?\bemail:\s*(\S+)").ok()?;
-    let captures = pattern.captures(line)?;
+    let captures = ACCESS_LOG_PATTERN.captures(line)?;
     Some(AccessEvent {
         domain: captures.get(1)?.as_str().to_owned(),
         email: captures.get(2)?.as_str().to_owned(),

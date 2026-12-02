@@ -148,6 +148,7 @@ pub struct DomainUsage {
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct TunnelEndpoint {
     pub id: Uuid,
+    pub generation: i64,
     pub quick_hostname: String,
     pub upstream_hostname: String,
     pub action_run_id: Option<String>,

@@ -11,7 +11,7 @@ Base path: `/api/v1`. Cookie-authenticated mutations require `X-CSRF-Token` from
 - `GET /me/usage`, `GET /me/configs`, `GET /me/domains`, `POST /me/language`
 - `POST /me/telegram/link` — `{telegram_id}`; requires in-bot confirmation.
 - `POST /me/telegram/unlink`
-- `GET /s/{subscription_token}` — Base64 VLESS subscription, no-store cache and current Quick hostname.
+- `GET /s/{subscription_token}` — Base64 VLESS subscription, no-store cache and current Quick hostname. `profile-update-interval` is expressed in whole hours (one hour by default); `subscription-ttl-seconds` preserves the configured exact value. Client refresh behavior still requires the listed real-client acceptance tests.
 
 ## Administration
 

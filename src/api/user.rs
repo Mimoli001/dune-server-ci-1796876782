@@ -1,3 +1,4 @@
+use super::ApiJson;
 use crate::{auth, domain::UserRecord, subscription, traffic, AppResult, AppState};
 use axum::{
     extract::{Path, State},
@@ -44,7 +45,7 @@ pub struct LanguageRequest {
 pub async fn language(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<LanguageRequest>,
+    ApiJson(request): ApiJson<LanguageRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = auth::authenticate(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &auth)?;

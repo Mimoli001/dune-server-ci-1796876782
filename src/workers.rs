@@ -1,6 +1,5 @@
 use crate::{traffic, tunnel, AppState};
-use chrono::Utc;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     fs::File,
     io::{AsyncBufReadExt, AsyncSeekExt, BufReader},
@@ -49,17 +48,22 @@ pub fn spawn(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -> Vec<J
                     if let Err(error)=tunnel::probe(&endpoint.quick_hostname,&tunnel_state.http).await{
                         failures = failures.saturating_add(1);
                         tracing::warn!(hostname=%endpoint.quick_hostname,%error,consecutive_failures=failures,"active quick tunnel probe failed");
-                        let _=sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) SELECT $1,'quick_tunnel_unhealthy','critical','open',$2 WHERE NOT EXISTS(SELECT 1 FROM incidents WHERE kind='quick_tunnel_unhealthy' AND status NOT IN('resolved'))")
-                            .bind(uuid::Uuid::new_v4()).bind(serde_json::json!({"hostname":endpoint.quick_hostname,"upstream":endpoint.upstream_hostname,"time":Utc::now()})).execute(&tunnel_state.pool).await;
-                        let _=crate::notifications::queue_admins_once(&tunnel_state,"tunnel.unhealthy",serde_json::json!({"hostname":endpoint.quick_hostname})).await;
+                        match tunnel::record_probe_failure(&tunnel_state,&endpoint).await {
+                            Ok(true) => {
+                                let _=crate::notifications::queue_admins_once(&tunnel_state,"tunnel.unhealthy",serde_json::json!({"hostname":endpoint.quick_hostname})).await;
+                            }
+                            Ok(false) => failures = 0,
+                            Err(error) => tracing::warn!(%error,"could not record Quick Tunnel health failure"),
+                        }
                         if failures >= 3 {
-                            let _=tunnel::retire(&tunnel_state.pool,endpoint.id).await;
+                            let _=tunnel::retire(&tunnel_state.pool,&endpoint).await;
                             failures = 0;
                         }
                     }else{
                         failures = 0;
-                        let _=sqlx::query("UPDATE tunnel_endpoints SET last_healthcheck_at=now() WHERE id=$1").bind(endpoint.id).execute(&tunnel_state.pool).await;
-                        let _=sqlx::query("UPDATE incidents SET status='resolved',resolved_at=now() WHERE kind='quick_tunnel_unhealthy' AND status<>'resolved'").execute(&tunnel_state.pool).await;
+                        if let Err(error)=tunnel::record_probe_success(&tunnel_state.pool,&endpoint).await {
+                            tracing::warn!(%error,"could not record Quick Tunnel health success");
+                        }
                     }
                 }
             },_=tunnel_shutdown.changed()=>break}
@@ -81,7 +85,7 @@ pub fn spawn(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -> Vec<J
         }
     });
     let mut workers = vec![traffic_worker, cleanup_worker, tunnel_worker, notification_worker];
-    if let Some(path) = std::env::var_os("XRAY_ACCESS_LOG_PATH") {
+    if let Some(path) = std::env::var_os("XRAY_ACCESS_LOG_PATH").filter(|path| !path.is_empty()) {
         let access_state = state.clone();
         let access_shutdown = shutdown.clone();
         workers.push(tokio::spawn(access_log_worker(
@@ -108,19 +112,28 @@ async fn log_metadata(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 async fn access_log_worker(state: Arc<AppState>, path: PathBuf, mut shutdown: watch::Receiver<bool>) {
-    let Ok(file) = File::open(&path).await else {
-        tracing::warn!(?path, "Xray access log is not readable");
-        return;
+    let mut reader = loop {
+        match File::open(&path).await {
+            Ok(file) => {
+                let mut reader = BufReader::new(file);
+                match reader.seek(std::io::SeekFrom::End(0)).await {
+                    Ok(_) => break reader,
+                    Err(error) => tracing::warn!(%error,"could not seek Xray access log"),
+                }
+            }
+            Err(error) => tracing::warn!(?path,%error,"Xray access log is not readable; retrying"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = shutdown.changed() => return,
+        }
     };
-    let mut reader = BufReader::new(file);
-    if let Err(error) = reader.seek(std::io::SeekFrom::End(0)).await {
-        tracing::warn!(%error,"could not seek Xray access log");
-        return;
-    }
     let mut position = log_metadata(&path).await.map_or(0, |meta| meta.1);
     let mut identity = log_metadata(&path).await;
     let mut identities = traffic::identity_email_map(&state.pool).await.unwrap_or_default();
     let mut refresh = tokio::time::interval(Duration::from_secs(60));
+    let mut domain_flush = tokio::time::interval(Duration::from_secs(1));
+    let mut domain_events = HashMap::new();
     loop {
         let mut line = String::new();
         tokio::select! {
@@ -141,15 +154,32 @@ async fn access_log_worker(state: Arc<AppState>, path: PathBuf, mut shutdown: wa
                         position=position.saturating_add(line.len() as u64);
                         if let Some(event)=traffic::parse_access_log(&line){
                             if let Some(user_id)=traffic::user_id_for_email(&event.email,&identities){
-                                if let Err(error)=traffic::record_domain_event(&state.pool,user_id,&event.domain).await{tracing::debug!(%error,"domain event not stored");}
+                                if let Some(domain)=traffic::normalize_domain(&event.domain){
+                                    if domain_events.len()>=2048 {
+                                        flush_domain_events(&state,&mut domain_events).await;
+                                    }
+                                    let connections=domain_events.entry((user_id,domain)).or_insert(0_i64);
+                                    *connections=connections.saturating_add(1);
+                                }
                             }
                         }
                     },
-                    Err(error)=>{tracing::warn!(%error,"Xray access log worker failed");break}
+                    Err(error)=>{tracing::warn!(%error,"Xray access log worker failed");flush_domain_events(&state,&mut domain_events).await;break}
                 }
             },
             _=refresh.tick()=>{identities=traffic::identity_email_map(&state.pool).await.unwrap_or(identities);},
-            _=shutdown.changed()=>break,
+            _=domain_flush.tick()=>{flush_domain_events(&state,&mut domain_events).await;},
+            _=shutdown.changed()=>{flush_domain_events(&state,&mut domain_events).await;break},
         }
+    }
+}
+
+async fn flush_domain_events(state: &AppState, events: &mut HashMap<(uuid::Uuid, String), i64>) {
+    if events.is_empty() {
+        return;
+    }
+    let events = std::mem::take(events);
+    if let Err(error) = traffic::record_domain_events(&state.pool, &events).await {
+        tracing::warn!(%error,event_groups=events.len(),"could not store batched Xray domain events");
     }
 }

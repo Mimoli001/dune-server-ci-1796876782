@@ -1,8 +1,10 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, setCsrfToken } from '../lib/api';
+import { api, ApiError, setCsrfToken } from '../lib/api';
 import { useLanguage } from './LanguageContext';
-import type { User } from '../types';
+import type { Language, User } from '../types';
+
+type UserUpdate = User | ((current: User) => User);
 
 interface AuthContextValue {
   user: User | null;
@@ -10,7 +12,9 @@ interface AuthContextValue {
   login: (username: string, password: string) => Promise<User>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
-  updateUser: (user: User) => void;
+  updateUser: (update: UserUpdate) => void;
+  changeLanguage: (language: Language) => Promise<void>;
+  clearSession: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -18,44 +22,115 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  const { setLanguage } = useLanguage();
+  const { language, setLanguage } = useLanguage();
+  const generation = useRef(0);
+  const languageRef = useRef(language);
+
+  useEffect(() => { languageRef.current = language; }, [language]);
+
+  const clearSession = useCallback(() => {
+    generation.current += 1;
+    setCsrfToken('');
+    setUser(null);
+    setLoading(false);
+  }, []);
 
   const refresh = useCallback(async () => {
-    const auth = await api.auth.me();
-    setCsrfToken(auth.csrf_token);
-    setLanguage(auth.user.language);
-    setUser(auth.user);
-  }, [setLanguage]);
+    const requestGeneration = generation.current;
+    try {
+      const auth = await api.auth.me();
+      if (requestGeneration !== generation.current) return;
+      setCsrfToken(auth.csrf_token);
+      // A language switch may be newer than the user snapshot returned by this request.
+      setUser((current) => current ? { ...auth.user, language: current.language } : auth.user);
+    } catch (error) {
+      if (requestGeneration === generation.current && error instanceof ApiError && error.status === 401) clearSession();
+      throw error;
+    }
+  }, [clearSession]);
 
   useEffect(() => {
     let active = true;
+    const requestGeneration = generation.current;
     api.auth.me()
       .then((auth) => {
-        if (!active) return;
+        if (!active || requestGeneration !== generation.current) return;
         setCsrfToken(auth.csrf_token);
         setLanguage(auth.user.language);
+        languageRef.current = auth.user.language;
         setUser(auth.user);
       })
-      .catch(() => { if (active) setUser(null); })
-      .finally(() => { if (active) setLoading(false); });
-    const unauthorized = () => { setCsrfToken(''); setUser(null); };
-    window.addEventListener('mezd:unauthorized', unauthorized);
-    return () => { active = false; window.removeEventListener('mezd:unauthorized', unauthorized); };
-  }, [setLanguage]);
+      .catch(() => {
+        if (!active || requestGeneration !== generation.current) return;
+        setCsrfToken('');
+        setUser(null);
+      })
+      .finally(() => {
+        if (active && requestGeneration === generation.current) setLoading(false);
+      });
+    window.addEventListener('mezd:unauthorized', clearSession);
+    return () => {
+      active = false;
+      window.removeEventListener('mezd:unauthorized', clearSession);
+    };
+  }, [clearSession, setLanguage]);
 
   const login = useCallback(async (username: string, password: string) => {
-    const auth = await api.auth.login(username, password);
-    setLanguage(auth.user.language);
-    setUser(auth.user);
-    return auth.user;
+    const requestGeneration = ++generation.current;
+    setLoading(true);
+    try {
+      const auth = await api.auth.login(username, password);
+      if (requestGeneration === generation.current) {
+        setLanguage(auth.user.language);
+        languageRef.current = auth.user.language;
+        setUser(auth.user);
+      }
+      return auth.user;
+    } finally {
+      if (requestGeneration === generation.current) setLoading(false);
+    }
   }, [setLanguage]);
 
   const logout = useCallback(async () => {
-    try { await api.auth.logout(); } finally { setUser(null); }
+    const requestGeneration = ++generation.current;
+    try {
+      await api.auth.logout();
+      if (requestGeneration === generation.current) clearSession();
+    } finally {
+      if (requestGeneration === generation.current) setLoading(false);
+    }
+  }, [clearSession]);
+
+  const changeLanguage = useCallback(async (next: Language) => {
+    const previous = languageRef.current;
+    const requestGeneration = ++generation.current;
+    languageRef.current = next;
+    setLanguage(next);
+    try {
+      await api.me.language(next);
+      if (requestGeneration === generation.current) {
+        setUser((current) => current ? { ...current, language: next } : current);
+      }
+    } catch (error) {
+      if (requestGeneration === generation.current) {
+        languageRef.current = previous;
+        setLanguage(previous);
+        setUser((current) => current ? { ...current, language: previous } : current);
+      }
+      throw error;
+    }
+  }, [setLanguage]);
+
+  const updateUser = useCallback((update: UserUpdate) => {
+    setUser((current) => {
+      if (!current) return current;
+      return typeof update === 'function' ? update(current) : update;
+    });
   }, []);
 
-  const updateUser = useCallback((next: User) => setUser(next), []);
-  const value = useMemo(() => ({ user, loading, login, logout, refresh, updateUser }), [user, loading, login, logout, refresh, updateUser]);
+  const value = useMemo(() => ({
+    user, loading, login, logout, refresh, updateUser, changeLanguage, clearSession,
+  }), [user, loading, login, logout, refresh, updateUser, changeLanguage, clearSession]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

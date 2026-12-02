@@ -37,6 +37,10 @@ pub async fn queue_user_once(state: &AppState, user_id: Uuid, kind: &str, payloa
 }
 
 pub async fn deliver_pending(state: &AppState) -> AppResult<()> {
+    // Do not retry notifications forever after a user unlinks Telegram.
+    sqlx::query("UPDATE notifications n SET status='failed',last_error='Telegram account is not linked',claimed_at=NULL WHERE n.status IN('pending','sending') AND NOT EXISTS(SELECT 1 FROM users u WHERE u.id=n.user_id AND u.telegram_id IS NOT NULL)")
+        .execute(&state.pool)
+        .await?;
     let pending = sqlx::query_as::<_, (Uuid,String,Value,Option<i64>,String)>(
         "WITH candidates AS (SELECT id FROM notifications WHERE (status='pending' AND attempts<5 AND next_attempt_at<=now() OR status='sending' AND claimed_at<now()-interval '5 minutes') ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED) UPDATE notifications n SET status='sending',claimed_at=now() FROM candidates c JOIN users u ON u.id=n.user_id WHERE n.id=c.id AND u.telegram_id IS NOT NULL RETURNING n.id,n.kind,n.payload,u.telegram_id,u.language"
     ).fetch_all(&state.pool).await?;
