@@ -280,11 +280,12 @@ websocket_probe() {
     # curl reports 101 and then waits for the upgraded connection, so its
     # timeout exit is expected and only the status line is authoritative;
     # the panel performs the full header validation before activation.
-    local status
+    local status ws_key
+    ws_key=$(head -c 16 /dev/urandom | base64 | tr -d '\n')
     status=$(run_scrubbed curl \
         --proto '=https' --tlsv1.2 --http1.1 --silent --output /dev/null \
         --header 'Connection: Upgrade' --header 'Upgrade: websocket' \
-        --header 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+        --header "Sec-WebSocket-Key: $ws_key" \
         --header 'Sec-WebSocket-Version: 13' \
         --connect-timeout 5 --max-time "$TUNNEL_WS_TIMEOUT_SECONDS" \
         --write-out '%{http_code}' "$CURRENT_URL$DEFAULT_WS_PATH" 2>/dev/null || true)
