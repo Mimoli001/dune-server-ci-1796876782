@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn upstream_details_are_private_and_admin_diagnostics_are_sanitized() {
-        let secret = String::from("AbcdEFGH_ijklMNOP-") + "1234567890qrstUVWXYZ12345";
+        let secret: &str = concat!("AbcdEFGH_ijklMNOP-", "1234567890qrstUVWXYZ12345");
         let error = AppError::Upstream(format!("provider rejected session {secret}"));
         assert_eq!(error.public_message(), "An upstream service is temporarily unavailable");
         assert!(!error.admin_diagnostic().contains(secret));

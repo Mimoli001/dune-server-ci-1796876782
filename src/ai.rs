@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn structured_context_and_history_are_screened_at_the_provider_boundary() {
-        let secret = String::from("AbcdEFGH_ijklMNOP-") + "1234567890qrstUVWXYZ12345";
+        let secret: &str = concat!("AbcdEFGH_ijklMNOP-", "1234567890qrstUVWXYZ12345");
         for context in [
             serde_json::json!({"history":[{"role":"admin","content":format!("https://panel.test/s/{secret}")}]}),
             serde_json::json!({"nested":[{"safe":"value"},[secret]]}),
