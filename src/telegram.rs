@@ -1,7 +1,7 @@
 use crate::{
     config::AppConfig,
     domain::{Role, ServiceIdentity, UserRecord},
-    security::{hash_password, random_token, token_hash, validate_username},
+    security::{hash_password_bounded, random_masterdnsvpn_key, random_token, token_hash, validate_username},
     subscription, AppError, AppResult, AppState,
 };
 use chrono::{Duration, Utc};
@@ -88,6 +88,23 @@ pub struct CallbackQuery {
     pub data: Option<String>,
 }
 
+fn api_failure(status: StatusCode, value: &Value) -> AppError {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return AppError::RateLimited {
+            retry_after_seconds: value
+                .pointer("/parameters/retry_after")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .max(1),
+        };
+    }
+    let description = value
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("Telegram API request failed");
+    AppError::UpstreamPrivate(description.to_owned())
+}
+
 impl TelegramClient {
     pub fn new(config: &AppConfig, http: reqwest::Client) -> Self {
         Self {
@@ -120,19 +137,7 @@ impl TelegramClient {
             .await
             .unwrap_or_else(|_| json!({"ok":false,"description":"invalid Telegram response"}));
         if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
-            let description = value
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("Telegram API request failed");
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(AppError::RateLimited {
-                    retry_after_seconds: value
-                        .pointer("/parameters/retry_after")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(5),
-                });
-            }
-            return Err(AppError::Upstream(description.to_owned()));
+            return Err(api_failure(status, &value));
         }
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -150,7 +155,7 @@ impl TelegramClient {
         }
         match self.api("sendMessage", body.clone()).await {
             Ok(_) => Ok(()),
-            Err(AppError::Upstream(_))
+            Err(AppError::Upstream(_) | AppError::UpstreamPrivate(_))
                 if keyboard.as_ref().is_some_and(|rows| {
                     rows.iter()
                         .flatten()
@@ -283,7 +288,10 @@ pub async fn create_link_request(state: &AppState, user: &UserRecord, telegram_i
             .bind(token_hash(&nonce))
             .execute(&state.pool)
             .await?;
-        tracing::warn!(%error,user_id=%user.id,"could not send Telegram link confirmation");
+        tracing::warn!(error=%error.admin_diagnostic(),user_id=%user.id,"could not send Telegram link confirmation");
+        if matches!(&error, AppError::RateLimited { .. }) {
+            return Err(error);
+        }
         return Err(AppError::Upstream(
             "Could not send a Telegram confirmation. Start the bot first and check the numeric ID.".into(),
         ));
@@ -366,26 +374,33 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
                 return Err(AppError::BadRequest("quota or days is outside allowed limits".into()));
             }
             let password = random_token(18);
+            let password_hash = hash_password_bounded(password.clone(), state.password_semaphore.clone()).await?;
             let user_id = Uuid::new_v4();
+            let masterdnsvpn_port =
+                crate::masterdnsvpn::port_for_new_identity(&state.pool, state.config.masterdnsvpn_enabled).await?;
+            let mut transaction = state.pool.begin().await?;
             let identity = ServiceIdentity {
                 user_id,
                 vless_uuid: Uuid::new_v4(),
                 subscription_token: random_token(32),
                 ws_path: state.config.default_ws_path.clone(),
+                masterdnsvpn_key: random_masterdnsvpn_key(),
+                masterdnsvpn_port,
                 created_at: Utc::now(),
                 revoked_at: None,
             };
             let quota = (quota_gb * 1024.0 * 1024.0 * 1024.0) as i64;
-            let mut transaction = state.pool.begin().await?;
             let user=sqlx::query_as::<_,UserRecord>("INSERT INTO users(id,username,password_hash,role,quota_bytes,expires_at,language) VALUES($1,$2,$3,'user',$4,$5,'en') RETURNING *")
-                .bind(user_id).bind(username).bind(hash_password(&password)?).bind(quota).bind(Utc::now()+Duration::days(days)).fetch_one(&mut *transaction).await?;
+                .bind(user_id).bind(username).bind(password_hash).bind(quota).bind(Utc::now()+Duration::days(days)).fetch_one(&mut *transaction).await?;
             sqlx::query(
-                "INSERT INTO service_identities(user_id,vless_uuid,subscription_token,ws_path) VALUES($1,$2,$3,$4)",
+                "INSERT INTO service_identities(user_id,vless_uuid,subscription_token,ws_path,masterdnsvpn_key,masterdnsvpn_port) VALUES($1,$2,$3,$4,$5,$6)",
             )
             .bind(user_id)
             .bind(identity.vless_uuid)
             .bind(&identity.subscription_token)
             .bind(&identity.ws_path)
+            .bind(&identity.masterdnsvpn_key)
+            .bind(identity.masterdnsvpn_port)
             .execute(&mut *transaction)
             .await?;
             sqlx::query("INSERT INTO traffic_state(user_id) VALUES($1)")
@@ -393,18 +408,28 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
                 .execute(&mut *transaction)
                 .await?;
             if let Err(error) = state.xray.sync_user(&user, &identity).await {
-                if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
-                    tracing::error!(%compensation_error,user_id=%user_id,"upstream client compensation failed; incident recorded");
-                    let _=sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
-                        .bind(Uuid::new_v4()).bind(json!({"user_id":user_id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+                let compensation = state.xray.delete_user(&user, &identity).await;
+                if let Err(compensation_error) = &compensation {
+                    tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%user_id,"upstream client compensation failed");
+                }
+                if let Err(incident_error) =
+                    crate::traffic::record_upstream_drift(&state.pool, user_id, user.enabled, compensation.is_ok())
+                        .await
+                {
+                    tracing::error!(%incident_error,user_id=%user_id,"could not record upstream state drift");
                 }
                 return Err(error);
             }
             if let Err(error) = transaction.commit().await {
-                if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
-                    tracing::error!(%compensation_error,user_id=%user_id,"upstream client compensation failed; incident recorded");
-                    let _=sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
-                        .bind(Uuid::new_v4()).bind(json!({"user_id":user_id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+                let compensation = state.xray.delete_user(&user, &identity).await;
+                if let Err(compensation_error) = &compensation {
+                    tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%user_id,"upstream client compensation failed");
+                }
+                if let Err(incident_error) =
+                    crate::traffic::record_upstream_drift(&state.pool, user_id, user.enabled, compensation.is_ok())
+                        .await
+                {
+                    tracing::error!(%incident_error,user_id=%user_id,"could not record upstream state drift");
                 }
                 return Err(AppError::Database(error));
             }
@@ -439,7 +464,8 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
         "/resetpass" => {
             let user = find_regular_by_name(state, parts.get(1).copied()).await?;
             let password = random_token(18);
-            crate::auth::update_password_and_revoke_sessions(&state.pool, user.id, hash_password(&password)?).await?;
+            let hash = hash_password_bounded(password.clone(), state.password_semaphore.clone()).await?;
+            crate::auth::update_password_and_revoke_sessions(&state.pool, user.id, hash).await?;
             bot_audit(state, admin.id, "user.password_reset.telegram", user.id, json!({})).await?;
             state
                 .telegram
@@ -474,11 +500,15 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
             }
             let identity = subscription::identity_for_user(&state.pool, user.id).await?;
             if let Err(error) = state.xray.set_enabled(&user, &identity, enabled).await {
-                if let Err(compensation_error) = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await
+                let compensation = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+                if let Err(compensation_error) = &compensation {
+                    tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%user.id,"upstream enable-state compensation failed");
+                }
+                if let Err(incident_error) =
+                    crate::traffic::record_upstream_drift(&state.pool, user.id, user.enabled, compensation.is_ok())
+                        .await
                 {
-                    tracing::error!(%compensation_error,user_id=%user.id,"upstream enable-state compensation failed; incident recorded");
-                    let _=sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
-                        .bind(Uuid::new_v4()).bind(json!({"user_id":user.id,"expected_enabled":user.enabled})).execute(&state.pool).await;
+                    tracing::error!(%incident_error,user_id=%user.id,"could not record upstream state drift");
                 }
                 return Err(error);
             }
@@ -488,11 +518,23 @@ async fn handle_admin_command(state: &AppState, admin: &UserRecord, text: &str) 
                 .execute(&mut *transaction)
                 .await
             {
-                let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+                let compensation = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+                if let Err(incident_error) =
+                    crate::traffic::record_upstream_drift(&state.pool, user.id, user.enabled, compensation.is_ok())
+                        .await
+                {
+                    tracing::error!(%incident_error,user_id=%user.id,"could not record upstream state drift");
+                }
                 return Err(AppError::Database(error));
             }
             if let Err(error) = transaction.commit().await {
-                let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+                let compensation = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+                if let Err(incident_error) =
+                    crate::traffic::record_upstream_drift(&state.pool, user.id, user.enabled, compensation.is_ok())
+                        .await
+                {
+                    tracing::error!(%incident_error,user_id=%user.id,"could not record upstream state drift");
+                }
                 return Err(AppError::Database(error));
             }
             if !enabled {
@@ -688,7 +730,12 @@ async fn handle_user_delete(state: &Arc<AppState>, callback: CallbackQuery) -> A
             return Err(AppError::Database(error));
         }
         if let Err(error) = transaction.commit().await {
-            let _ = state.xray.delete_user(&user, &identity).await;
+            let compensation = state.xray.delete_user(&user, &identity).await;
+            if let Err(incident_error) =
+                crate::traffic::record_upstream_drift(&state.pool, user_id, user.enabled, compensation.is_ok()).await
+            {
+                tracing::error!(%incident_error,user_id=%user_id,"could not record upstream state drift");
+            }
             return Err(AppError::Database(error));
         }
         Ok((user_id, user.username))
@@ -806,13 +853,12 @@ pub async fn handle_update(state: &Arc<AppState>, update: Update) -> AppResult<(
                 .await;
         }
         let rate_key = format!("ai:{}", user.id);
-        state.link_limiter.check(&rate_key)?;
-        state.link_limiter.consume(
+        state.link_limiter.consume_checked(
             &rate_key,
             20,
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(300),
-        );
+        )?;
         state
             .telegram
             .send_draft(from.id, (rand::random::<u32>() & 0x7fff_ffff).max(1) as i32)
@@ -1156,7 +1202,7 @@ trait AdminError {
 }
 impl AdminError for AppError {
     fn public_for_admin(&self) -> String {
-        self.to_string()
+        self.admin_diagnostic()
     }
 }
 
@@ -1263,6 +1309,22 @@ mod tests {
     fn html_is_escaped() {
         assert_eq!(escape("<b>&\""), "&lt;b&gt;&amp;&quot;");
     }
+    #[test]
+    fn telegram_retry_after_is_preserved_for_http_headers() {
+        let error = api_failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            &json!({"ok":false,"parameters":{"retry_after":17}}),
+        );
+        assert!(matches!(
+            error,
+            AppError::RateLimited {
+                retry_after_seconds: 17
+            }
+        ));
+        let fallback = api_failure(StatusCode::TOO_MANY_REQUESTS, &json!({"ok":false}));
+        assert!(matches!(fallback, AppError::RateLimited { retry_after_seconds: 5 }));
+    }
+
     #[test]
     fn callback_fits_telegram_limit() {
         let data = format!("link:{}", random_token(32));

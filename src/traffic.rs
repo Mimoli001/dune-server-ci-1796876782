@@ -1,6 +1,6 @@
 use crate::{
     domain::{ServiceIdentity, TrafficSample, UserRecord},
-    xray::{client_email, XrayTraffic},
+    xray::{protocol_client_email, ProxyProtocol, XrayTraffic},
     AppResult, AppState,
 };
 use futures::{stream, StreamExt};
@@ -56,17 +56,46 @@ async fn sync_one(state: &AppState, user: &UserRecord, identity: &ServiceIdentit
         .bind(user.id)
         .fetch_one(&mut *transaction)
         .await?;
-    let current = state.xray.traffic(identity).await?;
-    let previous = sqlx::query_as::<_, (i64, i64, bool)>(
-        "SELECT xray_up,xray_down,initialized FROM traffic_state WHERE user_id=$1 FOR UPDATE",
+    let current = state.xray.traffic_by_protocol(identity).await?;
+    let previous = sqlx::query_as::<_, (String, i64, i64, bool)>(
+        "SELECT protocol,xray_up,xray_down,initialized FROM protocol_traffic_state WHERE user_id=$1 FOR UPDATE",
     )
     .bind(user.id)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let (delta_up, delta_down) = deltas(previous, current);
+    .fetch_all(&mut *transaction)
+    .await?
+    .into_iter()
+    .map(|(protocol, up, down, initialized)| (protocol, (up, down, initialized)))
+    .collect::<HashMap<_, _>>();
+    let mut delta_up = 0_i64;
+    let mut delta_down = 0_i64;
+    let mut aggregate_up = 0_i64;
+    let mut aggregate_down = 0_i64;
+    for counters in &current {
+        let protocol = counters.protocol.as_str();
+        let (up, down) = deltas(
+            previous.get(protocol).copied(),
+            XrayTraffic {
+                up: counters.up,
+                down: counters.down,
+            },
+        );
+        delta_up = delta_up.saturating_add(up);
+        delta_down = delta_down.saturating_add(down);
+        aggregate_up = aggregate_up.saturating_add(counters.up);
+        aggregate_down = aggregate_down.saturating_add(counters.down);
+        sqlx::query(
+            "INSERT INTO protocol_traffic_state(user_id,protocol,xray_up,xray_down,initialized) VALUES($1,$2,$3,$4,true) ON CONFLICT(user_id,protocol) DO UPDATE SET xray_up=$3,xray_down=$4,initialized=true",
+        )
+        .bind(user.id)
+        .bind(protocol)
+        .bind(counters.up)
+        .bind(counters.down)
+        .execute(&mut *transaction)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO traffic_state (user_id,xray_up,xray_down,initialized,last_sync_at,last_error,accounted_up,accounted_down) VALUES ($1,$2,$3,true,now(),NULL,$4,$5) ON CONFLICT(user_id) DO UPDATE SET xray_up=$2,xray_down=$3,initialized=true,last_sync_at=now(),last_error=NULL,accounted_up=traffic_state.accounted_up+$4,accounted_down=traffic_state.accounted_down+$5"
-    ).bind(user.id).bind(current.up).bind(current.down).bind(delta_up).bind(delta_down).execute(&mut *transaction).await?;
+    ).bind(user.id).bind(aggregate_up).bind(aggregate_down).bind(delta_up).bind(delta_down).execute(&mut *transaction).await?;
     if delta_up > 0 || delta_down > 0 {
         sqlx::query("UPDATE users SET used_bytes=used_bytes+$2 WHERE id=$1")
             .bind(user.id)
@@ -140,10 +169,15 @@ async fn disable_for_limit(state: &AppState, user: &UserRecord) -> AppResult<()>
     if let Err(error) = state.xray.set_enabled(&user, &identity, false).await {
         // Disabling is fail-closed: retry the safe state rather than restoring
         // the previously enabled client after an ambiguous upstream response.
-        if let Err(compensation_error) = state.xray.set_enabled(&user, &identity, false).await {
-            tracing::error!(%compensation_error,user_id=%user.id,"upstream limit-disable compensation failed; incident recorded");
-            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
-                .bind(uuid::Uuid::new_v4()).bind(serde_json::json!({"user_id":user.id,"expected_enabled":false})).execute(&state.pool).await;
+        let compensation = state.xray.set_enabled(&user, &identity, false).await;
+        let compensation_succeeded = compensation.is_ok();
+        if let Err(compensation_error) = &compensation {
+            tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%user.id,"upstream limit-disable compensation failed");
+        }
+        if let Err(incident_error) =
+            record_upstream_drift(&state.pool, user.id, user.enabled, compensation_succeeded).await
+        {
+            tracing::error!(%incident_error,user_id=%user.id,"could not record upstream state drift");
         }
         return Err(error);
     }
@@ -273,8 +307,45 @@ pub async fn identity_email_map(pool: &PgPool) -> AppResult<HashMap<String, uuid
         .await?;
     Ok(identities
         .into_iter()
-        .map(|identity| (client_email(&identity), identity.user_id))
+        .flat_map(|identity| {
+            [ProxyProtocol::Vless, ProxyProtocol::Vmess, ProxyProtocol::Trojan]
+                .map(|protocol| (protocol_client_email(protocol, &identity), identity.user_id))
+        })
         .collect())
+}
+
+/// Record the local/upstream state difference after both successful and failed
+/// fail-closed compensation. A successful disable still needs operator review:
+/// the rolled-back local row may continue to say that the account is enabled.
+pub async fn record_upstream_drift(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+    expected_enabled: bool,
+    compensation_succeeded: bool,
+) -> AppResult<()> {
+    let context = serde_json::json!({
+        "user_id":user_id,
+        "expected_enabled":expected_enabled,
+        "fail_closed_compensation_succeeded":compensation_succeeded,
+    });
+    let updated = sqlx::query(
+        "UPDATE incidents SET sanitized_context=sanitized_context||$2,updated_at=now() WHERE kind='upstream_state_drift' AND status='open' AND sanitized_context->>'user_id'=$1",
+    )
+    .bind(user_id.to_string())
+    .bind(&context)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        sqlx::query(
+            "INSERT INTO incidents(id,kind,severity,status,sanitized_context) SELECT $1,'upstream_state_drift','critical','open',$2 WHERE NOT EXISTS(SELECT 1 FROM incidents WHERE kind='upstream_state_drift' AND status='open' AND sanitized_context->>'user_id'=$3)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(context)
+        .bind(user_id.to_string())
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn audit(state: &AppState, actor: uuid::Uuid, action: &str, details: serde_json::Value) -> AppResult<()> {

@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod masterdnsvpn;
 pub mod migrations;
 pub mod notifications;
 pub mod rate_limit;

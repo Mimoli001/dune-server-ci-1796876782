@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 const HEALTH_BODY_LIMIT: usize = 128;
 const HEALTH_BODY: &str = "mezd-tunnel-upstream-ok";
+const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const WEBSOCKET_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 
 #[derive(Debug, Deserialize)]
 pub struct TunnelIngestRequest {
@@ -47,7 +49,16 @@ pub fn validate_quick_hostname(hostname: &str) -> AppResult<String> {
     }
 }
 
-pub async fn probe(hostname: &str, http: &reqwest::Client) -> AppResult<()> {
+/// Prove both the authenticated health endpoint and an actual WebSocket
+/// upgrade on the candidate hostname and configured VLESS path. TLS and HTTP
+/// Host/SNI are derived from the candidate URL; no upstream attestation is
+/// inferred beyond the responses observed through the candidate connection.
+pub async fn probe(hostname: &str, ws_path: &str, http: &reqwest::Client) -> AppResult<()> {
+    probe_health(hostname, http).await?;
+    probe_websocket_path(hostname, ws_path, http).await
+}
+
+async fn probe_health(hostname: &str, http: &reqwest::Client) -> AppResult<()> {
     let mut response = http
         .get(format!("https://{hostname}/.well-known/mezd-tunnel-health"))
         .timeout(Duration::from_secs(15))
@@ -81,6 +92,43 @@ pub async fn probe(hostname: &str, http: &reqwest::Client) -> AppResult<()> {
     Ok(())
 }
 
+async fn probe_websocket_path(hostname: &str, ws_path: &str, http: &reqwest::Client) -> AppResult<()> {
+    if !ws_path.starts_with('/') || ws_path.contains(['?', '#', ' ', '\r', '\n']) {
+        return Err(AppError::Internal("invalid configured VLESS WebSocket path".into()));
+    }
+    websocket_upgrade(format!("https://{hostname}{ws_path}"), http).await
+}
+
+async fn websocket_upgrade(url: String, http: &reqwest::Client) -> AppResult<()> {
+    let response = http
+        .get(url)
+        .header(reqwest::header::CONNECTION, "Upgrade")
+        .header(reqwest::header::UPGRADE, "websocket")
+        .header("sec-websocket-key", WEBSOCKET_KEY)
+        .header("sec-websocket-version", "13")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| AppError::Upstream(format!("quick tunnel WebSocket health check failed: {error}")))?;
+    let valid_upgrade = response
+        .headers()
+        .get(reqwest::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let valid_accept = response
+        .headers()
+        .get("sec-websocket-accept")
+        .and_then(|value| value.to_str().ok())
+        == Some(WEBSOCKET_ACCEPT);
+    if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS || !valid_upgrade || !valid_accept {
+        return Err(AppError::Upstream(format!(
+            "quick tunnel VLESS WebSocket path did not complete a valid upgrade (HTTP {})",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
 pub async fn ingest(state: &AppState, request: TunnelIngestRequest) -> AppResult<TunnelEndpoint> {
     let hostname = validate_quick_hostname(&request.quick_hostname)?;
     if request.action_run_id.as_ref().is_some_and(|id| id.len() > 128) {
@@ -92,20 +140,46 @@ pub async fn ingest(state: &AppState, request: TunnelIngestRequest) -> AppResult
             .fetch_optional(&state.pool)
             .await?
     {
-        if existing.status != "active" {
-            return Err(AppError::Conflict(
-                "a retired, failed or pending Quick hostname cannot be reactivated".into(),
-            ));
+        match existing.status.as_str() {
+            "active" => {
+                probe(&hostname, &state.config.default_ws_path, &state.http).await?;
+                return sqlx::query_as::<_, TunnelEndpoint>(
+                    "UPDATE tunnel_endpoints SET last_healthcheck_at=now() WHERE id=$1 AND generation=$2 AND status='active' RETURNING *",
+                )
+                .bind(existing.id)
+                .bind(existing.generation)
+                .fetch_optional(&state.pool)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Conflict("the active Quick Tunnel changed during its health check".into())
+                });
+            }
+            // A hostname whose only probe failed (for example while Xray was
+            // briefly unavailable) was never advertised, so the supervisor's
+            // retry of the same cloudflared instance may probe it again.
+            // Generation fencing in activate_probed still prevents a
+            // superseded candidate from replacing a newer active tunnel, and
+            // retired hostnames remain terminal below.
+            "failed" => {
+                let candidate = requeue_failed(&state.pool, existing.id).await?;
+                if let Err(error) = probe(&hostname, &state.config.default_ws_path, &state.http).await {
+                    sqlx::query("UPDATE tunnel_endpoints SET status='failed' WHERE id=$1 AND status='probing'")
+                        .bind(candidate.id)
+                        .execute(&state.pool)
+                        .await?;
+                    return Err(error);
+                }
+                return activate_probed(state, &candidate).await;
+            }
+            "probing" => {
+                return Err(AppError::Conflict("this Quick hostname is already being probed".into()));
+            }
+            _ => {
+                return Err(AppError::Conflict(
+                    "a retired Quick hostname cannot be reactivated".into(),
+                ));
+            }
         }
-        probe(&hostname, &state.http).await?;
-        return sqlx::query_as::<_, TunnelEndpoint>(
-            "UPDATE tunnel_endpoints SET last_healthcheck_at=now() WHERE id=$1 AND generation=$2 AND status='active' RETURNING *",
-        )
-        .bind(existing.id)
-        .bind(existing.generation)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| AppError::Conflict("the active Quick Tunnel changed during its health check".into()));
     }
 
     // Allocate the generation before probing. If this probe completes late, the
@@ -124,7 +198,7 @@ pub async fn ingest(state: &AppState, request: TunnelIngestRequest) -> AppResult
             "this Quick hostname was already processed; generate a new hostname".into(),
         ));
     };
-    if let Err(error) = probe(&hostname, &state.http).await {
+    if let Err(error) = probe(&hostname, &state.config.default_ws_path, &state.http).await {
         sqlx::query("UPDATE tunnel_endpoints SET status='failed' WHERE id=$1 AND status='probing'")
             .bind(candidate.id)
             .execute(&state.pool)
@@ -133,6 +207,20 @@ pub async fn ingest(state: &AppState, request: TunnelIngestRequest) -> AppResult
     }
 
     activate_probed(state, &candidate).await
+}
+
+/// Move a never-activated candidate whose probe failed back to `probing` for
+/// one retry. The compare-and-swap on status makes concurrent retries safe,
+/// and retired/active endpoints are rejected. Public for the PostgreSQL
+/// integration suite, like [`activate_probed`].
+pub async fn requeue_failed(pool: &PgPool, id: Uuid) -> AppResult<TunnelEndpoint> {
+    sqlx::query_as::<_, TunnelEndpoint>(
+        "UPDATE tunnel_endpoints SET status='probing' WHERE id=$1 AND status='failed' RETURNING *",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::Conflict("only a failed Quick Tunnel candidate can be re-probed".into()))
 }
 
 /// Activate a candidate only after its real health probe has succeeded. This
@@ -265,6 +353,43 @@ pub async fn retire(pool: &PgPool, endpoint: &TunnelEndpoint) -> AppResult<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn candidate_websocket_requires_a_real_valid_upgrade() {
+        use wiremock::{
+            matchers::{header, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ws"))
+            .and(header("upgrade", "websocket"))
+            .and(header("sec-websocket-key", WEBSOCKET_KEY))
+            .and(header("sec-websocket-version", "13"))
+            .respond_with(
+                ResponseTemplate::new(101)
+                    .insert_header("upgrade", "websocket")
+                    .insert_header("sec-websocket-accept", WEBSOCKET_ACCEPT),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        websocket_upgrade(format!("{}/ws", server.uri()), &client)
+            .await
+            .unwrap();
+
+        let rejected = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ws"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&rejected)
+            .await;
+        assert!(websocket_upgrade(format!("{}/ws", rejected.uri()), &client)
+            .await
+            .is_err());
+    }
 
     #[test]
     fn validates_only_quick_cloudflare_hosts() {

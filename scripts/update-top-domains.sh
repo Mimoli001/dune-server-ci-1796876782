@@ -46,7 +46,7 @@ trap cleanup EXIT
 
 curl --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --fail --silent --show-error --connect-timeout 15 --max-time 180 \
-    --retry 3 --retry-delay 2 --output "$WORK_DIR/tranco.csv.zip" \
+    --max-filesize 16777216 --retry 3 --retry-delay 2 --output "$WORK_DIR/tranco.csv.zip" \
     --write-out '%{url_effective}\n' "$SOURCE_URL" > "$WORK_DIR/effective-url"
 EFFECTIVE_URL=$(head -n 1 "$WORK_DIR/effective-url")
 
@@ -71,14 +71,29 @@ archive_path, output_arg, source_url, effective_url = sys.argv[1:]
 output = Path(output_arg)
 label_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 domains = []
+max_compressed_size = 16 * 1024 * 1024
+max_uncompressed_size = 128 * 1024 * 1024
+max_zip_ratio = 100
+if Path(archive_path).stat().st_size > max_compressed_size:
+    raise SystemExit("Tranco ZIP exceeds the 16 MiB compressed download limit")
+csv.field_size_limit(4096)
 
 with zipfile.ZipFile(archive_path) as archive:
-    csv_members = [item for item in archive.infolist() if not item.is_dir() and item.filename.endswith(".csv")]
-    if len(csv_members) != 1:
-        raise SystemExit("Expected exactly one CSV file in the Tranco archive")
+    members = archive.infolist()
+    if len(members) > 8 or any(item.flag_bits & 0x1 for item in members):
+        raise SystemExit("Tranco ZIP has too many entries or uses encryption")
+    csv_members = [item for item in members if not item.is_dir() and item.filename.endswith(".csv")]
+    total_uncompressed = sum(item.file_size for item in members)
+    total_compressed = sum(item.compress_size for item in members)
+    if len(csv_members) != 1 or total_uncompressed > max_uncompressed_size:
+        raise SystemExit("Expected one bounded CSV file in the Tranco archive")
+    if total_compressed <= 0 or total_uncompressed / total_compressed > max_zip_ratio:
+        raise SystemExit("Tranco ZIP exceeds the maximum 100:1 archive expansion ratio")
     member = csv_members[0]
-    if member.file_size <= 0 or member.file_size > 128 * 1024 * 1024:
+    if member.file_size <= 0 or member.file_size > max_uncompressed_size:
         raise SystemExit("Tranco CSV has an unexpected uncompressed size")
+    if member.compress_size <= 0 or member.file_size / member.compress_size > max_zip_ratio:
+        raise SystemExit("Tranco CSV exceeds the maximum 100:1 ZIP expansion ratio")
     with archive.open(member) as raw:
         text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
         reader = csv.reader(text)

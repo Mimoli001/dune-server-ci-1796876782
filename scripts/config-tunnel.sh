@@ -7,16 +7,18 @@ usage() {
 Usage: config-tunnel.sh [run|restart|status|validate]
 
 run       Supervise quick tunnels (the default). Extract each new random
-          *.trycloudflare.com hostname, require an HTTP health response, and
-          optionally publish it to the panel. Restarts on cloudflared exit,
+          *.trycloudflare.com hostname, require the exact health body and a
+          WebSocket upgrade, and optionally publish it to the panel. Restarts on cloudflared exit,
           repeated health failures, SIGHUP, or CONFIG_TUNNEL_RESTART_TRIGGER_PATH.
 restart   Create/touch the trigger file for a running supervisor.
 status    Print the non-secret current-hostname JSON status file.
 validate  Check dependencies and configuration without starting a tunnel.
 
-Required for run: cloudflared, curl, python3, flock. The quick tunnel always
-uses --url "$TUNNEL_UPSTREAM_URL" and --http-host-header "$TUNNEL_ORIGIN_HOST".
-Defaults are https://t.go.mezd.ir and t.go.mezd.ir respectively.
+Required for run: cloudflared, curl, python3, flock. cloudflared --version must
+be at least CLOUDFLARED_MIN_VERSION (default 2024.1.0); CLOUDFLARED_BINARY_SHA256 can
+additionally require an exact lowercase SHA-256 binary digest. The quick tunnel
+always uses --url "$TUNNEL_UPSTREAM_URL" and --http-host-header
+"$TUNNEL_ORIGIN_HOST". Defaults are https://t.go.mezd.ir and t.go.mezd.ir.
 
 Optional panel publication requires both PANEL_TUNNEL_INGEST_URL (HTTPS) and
 TUNNEL_INGEST_SECRET. The bearer secret is sent to curl over stdin, never put in
@@ -33,6 +35,8 @@ esac
 [ "$#" -le 1 ] || { usage >&2; exit 2; }
 
 CLOUDFLARED_BIN=${CLOUDFLARED_BIN:-cloudflared}
+CLOUDFLARED_MIN_VERSION=${CLOUDFLARED_MIN_VERSION:-2024.1.0}
+CLOUDFLARED_BINARY_SHA256=${CLOUDFLARED_BINARY_SHA256:-}
 TUNNEL_UPSTREAM_URL=${TUNNEL_UPSTREAM_URL:-https://t.go.mezd.ir}
 TUNNEL_ORIGIN_HOST=${TUNNEL_ORIGIN_HOST:-t.go.mezd.ir}
 TUNNEL_HEALTH_PATH=${TUNNEL_HEALTH_PATH:-/.well-known/mezd-tunnel-health}
@@ -47,6 +51,7 @@ TUNNEL_START_TIMEOUT_SECONDS=${TUNNEL_START_TIMEOUT_SECONDS:-90}
 TUNNEL_HEALTH_INTERVAL_SECONDS=${TUNNEL_HEALTH_INTERVAL_SECONDS:-30}
 TUNNEL_HEALTH_FAILURE_LIMIT=${TUNNEL_HEALTH_FAILURE_LIMIT:-3}
 TUNNEL_HTTP_TIMEOUT_SECONDS=${TUNNEL_HTTP_TIMEOUT_SECONDS:-12}
+TUNNEL_WS_TIMEOUT_SECONDS=${TUNNEL_WS_TIMEOUT_SECONDS:-5}
 TUNNEL_PANEL_TIMEOUT_SECONDS=${TUNNEL_PANEL_TIMEOUT_SECONDS:-15}
 LOG_FILE=$CONFIG_TUNNEL_STATE_DIR/cloudflared.log
 
@@ -57,6 +62,28 @@ log() {
 fail() {
     log "ERROR: $*"
     exit 1
+}
+
+run_scrubbed() {
+    # Quick Tunnels need no provider credentials or GitHub tokens. Preserve only
+    # ordinary execution, CA/proxy and non-secret run-ID settings so the existing
+    # terminal runner keeps working without inheriting its snapshot/session keys.
+    local clean_environment=(
+        env -i
+        "PATH=$PATH"
+        "HOME=${HOME:-/tmp}"
+        "LANG=C"
+        "NO_COLOR=1"
+    )
+    local name
+    for name in TMPDIR TZ LC_ALL SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE \
+        HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy \
+        GITHUB_RUN_ID; do
+        if [ "${!name+x}" = x ]; then
+            clean_environment+=("$name=${!name}")
+        fi
+    done
+    "${clean_environment[@]}" "$@"
 }
 
 if [ "$COMMAND" = restart ]; then
@@ -75,6 +102,32 @@ for command_name in curl python3 flock grep sed tail date; do
     command -v "$command_name" >/dev/null 2>&1 || fail "Required command not found: $command_name"
 done
 command -v "$CLOUDFLARED_BIN" >/dev/null 2>&1 || fail "cloudflared not found: $CLOUDFLARED_BIN"
+CLOUDFLARED_BIN_PATH=$(command -v "$CLOUDFLARED_BIN")
+[ -f "$CLOUDFLARED_BIN_PATH" ] && [ -x "$CLOUDFLARED_BIN_PATH" ] \
+    || fail "cloudflared is not an executable regular file: $CLOUDFLARED_BIN_PATH"
+if [ -n "$CLOUDFLARED_BINARY_SHA256" ]; then
+    command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required to verify cloudflared"
+    [[ "$CLOUDFLARED_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+        || fail "CLOUDFLARED_BINARY_SHA256 must be exactly 64 lowercase hexadecimal characters"
+    read -r actual_cloudflared_sha256 _ < <(sha256sum -- "$CLOUDFLARED_BIN_PATH")
+    [ "$actual_cloudflared_sha256" = "$CLOUDFLARED_BINARY_SHA256" ] \
+        || fail "cloudflared binary digest does not match CLOUDFLARED_BINARY_SHA256"
+fi
+cloudflared_version_output=$(run_scrubbed "$CLOUDFLARED_BIN_PATH" --version 2>&1) \
+    || fail "cloudflared --version failed; refusing an unverified binary"
+run_scrubbed python3 - "$CLOUDFLARED_MIN_VERSION" "$cloudflared_version_output" <<'PYTHON'
+import re
+import sys
+minimum = sys.argv[1]
+reported = sys.argv[2]
+match = re.search(r"\b(20[0-9]{2}\.[0-9]+\.[0-9]+)\b", reported)
+if not match or not re.fullmatch(r"20[0-9]{2}\.[0-9]+\.[0-9]+", minimum):
+    raise SystemExit("could not verify cloudflared version")
+version = tuple(map(int, match.group(1).split(".")))
+required = tuple(map(int, minimum.split(".")))
+if version < required:
+    raise SystemExit(f"cloudflared {match.group(1)} is older than required {minimum}")
+PYTHON
 
 is_positive_integer() {
     case "$1" in
@@ -84,14 +137,15 @@ is_positive_integer() {
 }
 for value in "$TUNNEL_POLL_SECONDS" "$TUNNEL_START_TIMEOUT_SECONDS" \
     "$TUNNEL_HEALTH_INTERVAL_SECONDS" "$TUNNEL_HEALTH_FAILURE_LIMIT" \
-    "$TUNNEL_HTTP_TIMEOUT_SECONDS" "$TUNNEL_PANEL_TIMEOUT_SECONDS"; do
+    "$TUNNEL_HTTP_TIMEOUT_SECONDS" "$TUNNEL_PANEL_TIMEOUT_SECONDS" \
+    "$TUNNEL_WS_TIMEOUT_SECONDS"; do
     is_positive_integer "$value" || fail "Timeout, interval, and failure-limit values must be positive integers"
 done
 case "$TUNNEL_UPSTREAM_URL" in
     https://*) ;;
     *) fail "TUNNEL_UPSTREAM_URL must use HTTPS" ;;
 esac
-UPSTREAM_HOSTNAME=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$TUNNEL_UPSTREAM_URL")
+UPSTREAM_HOSTNAME=$(run_scrubbed python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$TUNNEL_UPSTREAM_URL")
 [ "$UPSTREAM_HOSTNAME" = "$TUNNEL_ORIGIN_HOST" ] || fail "Upstream URL host must equal TUNNEL_ORIGIN_HOST"
 [ "$TUNNEL_ORIGIN_HOST" = "t.go.mezd.ir" ] || fail "TUNNEL_ORIGIN_HOST must be t.go.mezd.ir for the required chain"
 case "$TUNNEL_HEALTH_PATH" in
@@ -200,8 +254,8 @@ launch_tunnel() {
     CURRENT_URL=
     POSTED_HOST=
     log "Starting quick tunnel to $TUNNEL_UPSTREAM_URL with origin Host $TUNNEL_ORIGIN_HOST"
-    # Do not leak the panel bearer into the cloudflared process environment.
-    env -u TUNNEL_INGEST_SECRET "$CLOUDFLARED_BIN" tunnel \
+    # Do not leak panel, terminal, GitHub or snapshot credentials to cloudflared.
+    run_scrubbed "$CLOUDFLARED_BIN_PATH" tunnel \
         --no-autoupdate \
         --url "$TUNNEL_UPSTREAM_URL" \
         --http-host-header "$TUNNEL_ORIGIN_HOST" \
@@ -219,19 +273,42 @@ extract_hostname() {
     fi
 }
 
+websocket_probe() {
+    # Mirror the panel gate locally so a tunnel whose health endpoint answers
+    # but whose WebSocket path does not upgrade (for example while Xray is
+    # down) is restarted instead of publishing a hostname the panel rejects.
+    # curl reports 101 and then waits for the upgraded connection, so its
+    # timeout exit is expected and only the status line is authoritative;
+    # the panel performs the full header validation before activation.
+    local status
+    status=$(run_scrubbed curl \
+        --proto '=https' --tlsv1.2 --http1.1 --silent --output /dev/null \
+        --header 'Connection: Upgrade' --header 'Upgrade: websocket' \
+        --header 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+        --header 'Sec-WebSocket-Version: 13' \
+        --connect-timeout 5 --max-time "$TUNNEL_WS_TIMEOUT_SECONDS" \
+        --write-out '%{http_code}' "$CURRENT_URL$DEFAULT_WS_PATH" 2>/dev/null || true)
+    [ "$status" = 101 ]
+}
+
 health_check() {
     [ -n "$CURRENT_HOST" ] || return 1
-    local status
-    status=$(env -u TUNNEL_INGEST_SECRET curl \
-        --proto '=https' --tlsv1.2 --silent --output /dev/null \
+    local response status body
+    response=$(run_scrubbed curl \
+        --proto '=https' --tlsv1.2 --silent --max-filesize 4096 \
         --connect-timeout 5 --max-time "$TUNNEL_HTTP_TIMEOUT_SECONDS" \
-        --write-out '%{http_code}' "$CURRENT_URL$TUNNEL_HEALTH_PATH" 2>/dev/null || true)
-    [ "$status" = 200 ]
+        --write-out $'\n__MEZD_HTTP_CODE__%{http_code}' \
+        "$CURRENT_URL$TUNNEL_HEALTH_PATH" 2>/dev/null || true)
+    status=${response##*__MEZD_HTTP_CODE__}
+    body=$(printf '%s' "${response%%__MEZD_HTTP_CODE__*}" | sed -e 's/[[:space:]]*$//')
+    [ "$status" = 200 ] || return 1
+    [ "$body" = "mezd-tunnel-upstream-ok" ] || return 1
+    websocket_probe
 }
 
 write_status() {
     local temporary=$CONFIG_TUNNEL_STATUS_FILE.tmp
-    env -u TUNNEL_INGEST_SECRET python3 - \
+    run_scrubbed python3 - \
         "$CURRENT_HOST" "$CURRENT_URL" "$TUNNEL_UPSTREAM_URL" "$DEFAULT_WS_PATH" > "$temporary" <<'PYTHON'
 import datetime
 import json
@@ -254,7 +331,7 @@ publish_hostname() {
     [ "$POSTED_HOST" != "$CURRENT_HOST" ] || return 0
     local payload=$CONFIG_TUNNEL_STATE_DIR/panel-payload.json
     local status
-    env -u TUNNEL_INGEST_SECRET python3 - \
+    run_scrubbed python3 - \
         "$CURRENT_HOST" "$CURRENT_URL" "$TUNNEL_UPSTREAM_URL" "$DEFAULT_WS_PATH" > "$payload" <<'PYTHON'
 import datetime
 import json
@@ -270,7 +347,7 @@ PYTHON
     # curl reads the Authorization header from stdin. Neither the secret nor an
     # Authorization command-line argument is exposed in logs or the process list.
     status=$(printf 'Authorization: Bearer %s\r\n' "$TUNNEL_INGEST_SECRET" | \
-        env -u TUNNEL_INGEST_SECRET curl --proto '=https' --tlsv1.2 \
+        run_scrubbed curl --proto '=https' --tlsv1.2 \
             --silent --show-error --output /dev/null \
             --connect-timeout 5 --max-time "$TUNNEL_PANEL_TIMEOUT_SECONDS" \
             --request POST --header @- --header 'Content-Type: application/json' \

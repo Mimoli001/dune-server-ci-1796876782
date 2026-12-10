@@ -44,15 +44,34 @@ export interface DomainUsage {
   observed_bytes: number | null;
 }
 
+export type ProxyProtocol = 'vless' | 'vmess' | 'trojan' | 'masterdnsvpn';
+
 export interface ConfigLink {
   name: string;
   uri: string;
+  protocol: ProxyProtocol;
+  route: 'direct' | 'quick' | 'dns';
+  country_code: string;
+  city_en: string;
+  city_fa: string;
 }
 
 export interface Configs {
   subscription_url: string;
   direct: ConfigLink;
   tunnel: ConfigLink | null;
+  servers: ConfigLink[];
+  generated_at?: string;
+}
+
+export interface SessionInfo {
+  id: string;
+  device_name: string | null;
+  auth_method: 'cookie' | 'bearer';
+  current: boolean;
+  created_at: string;
+  last_active: string | null;
+  expires_at: string;
 }
 
 export interface AdminOverview {

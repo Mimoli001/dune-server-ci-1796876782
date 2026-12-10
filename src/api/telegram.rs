@@ -22,15 +22,19 @@ pub async fn link(
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = auth::authenticate(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &auth)?;
-    let key = format!("link:{}", auth.user.id);
-    state.link_limiter.check(&key)?;
-    if let Err(error) = telegram::create_link_request(&state, &auth.user, request.telegram_id).await {
-        state
-            .link_limiter
-            .failure(&key, 5, Duration::from_secs(600), Duration::from_secs(3600));
-        return Err(error);
-    }
-    state.link_limiter.success(&key);
+    let user_key = format!("link:user:{}", auth.user.id);
+    let target_key = format!("link:target:{}", request.telegram_id);
+    state.link_limiter.check(&user_key)?;
+    state.link_limiter.check(&target_key)?;
+    // Successful sends count too: clearing the limiter after each successful
+    // request would permit unlimited Telegram spam and database writes.
+    state
+        .link_limiter
+        .consume_checked(&user_key, 5, Duration::from_secs(600), Duration::from_secs(3600))?;
+    state
+        .link_limiter
+        .consume_checked(&target_key, 10, Duration::from_secs(3600), Duration::from_secs(3600))?;
+    telegram::create_link_request(&state, &auth.user, request.telegram_id).await?;
     Ok(Json(
         json!({"ok":true,"message":"Confirm the request in Telegram within 10 minutes"}),
     ))

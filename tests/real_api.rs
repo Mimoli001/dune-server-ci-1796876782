@@ -3,14 +3,18 @@ use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::{Duration, Utc};
 use mezd_panel::{
     api,
     domain::{ServiceIdentity, UserRecord},
+    masterdnsvpn::{CompositeService, MasterDnsVpnService},
     security::{hash_password, random_token, token_hash},
     telegram::{CallbackQuery, TgUser, Update},
-    xray::{XrayService, XrayTraffic},
+    xray::{ProtocolTraffic, ProxyProtocol, XrayService, XrayTraffic},
     AppConfig, AppResult, AppState,
 };
 use serde_json::{json, Value};
@@ -25,6 +29,9 @@ use uuid::Uuid;
 #[derive(Default)]
 struct MockXray {
     clients: Mutex<HashMap<Uuid, (bool, XrayTraffic)>>,
+    protocol_clients: Mutex<HashMap<Uuid, Vec<ProtocolTraffic>>>,
+    reset_failures: Mutex<HashMap<ProxyProtocol, usize>>,
+    fail_next_set_enabled: Mutex<bool>,
 }
 #[async_trait]
 impl XrayService for MockXray {
@@ -36,6 +43,14 @@ impl XrayService for MockXray {
         Ok(())
     }
     async fn set_enabled(&self, _: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<()> {
+        let mut fail = self.fail_next_set_enabled.lock().unwrap();
+        if *fail {
+            *fail = false;
+            return Err(mezd_panel::AppError::Upstream(
+                "synthetic set-enabled transport failure".into(),
+            ));
+        }
+        drop(fail);
         self.clients
             .lock()
             .unwrap()
@@ -56,12 +71,103 @@ impl XrayService for MockXray {
             .map(|v| v.1)
             .unwrap_or_default())
     }
+    async fn traffic_by_protocol(&self, identity: &ServiceIdentity) -> AppResult<Vec<ProtocolTraffic>> {
+        if let Some(traffic) = self.protocol_clients.lock().unwrap().get(&identity.vless_uuid).cloned() {
+            return Ok(traffic);
+        }
+        let traffic = self.traffic(identity).await?;
+        Ok(vec![ProtocolTraffic {
+            protocol: ProxyProtocol::Vless,
+            up: traffic.up,
+            down: traffic.down,
+        }])
+    }
     async fn reset_traffic(&self, identity: &ServiceIdentity) -> AppResult<()> {
         self.clients
             .lock()
             .unwrap()
             .entry(identity.vless_uuid)
             .and_modify(|v| v.1 = XrayTraffic::default());
+        Ok(())
+    }
+
+    async fn reset_protocol_traffic(&self, identity: &ServiceIdentity, protocol: ProxyProtocol) -> AppResult<()> {
+        {
+            let mut failures = self.reset_failures.lock().unwrap();
+            if let Some(remaining) = failures.get_mut(&protocol) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Err(mezd_panel::AppError::Upstream(format!(
+                        "synthetic {} reset failure",
+                        protocol.as_str()
+                    )));
+                }
+            }
+        }
+        if protocol == ProxyProtocol::Vless {
+            self.reset_traffic(identity).await?;
+        }
+        if let Some(counters) = self.protocol_clients.lock().unwrap().get_mut(&identity.vless_uuid) {
+            for counter in counters.iter_mut().filter(|counter| counter.protocol == protocol) {
+                counter.up = 0;
+                counter.down = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MockMasterDns {
+    clients: Mutex<HashMap<Uuid, (bool, XrayTraffic)>>,
+    ports: Mutex<HashMap<Uuid, i32>>,
+}
+
+#[async_trait]
+impl MasterDnsVpnService for MockMasterDns {
+    async fn sync_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
+        self.clients
+            .lock()
+            .unwrap()
+            .insert(identity.user_id, (user.enabled, XrayTraffic::default()));
+        self.ports
+            .lock()
+            .unwrap()
+            .insert(identity.user_id, identity.masterdnsvpn_port);
+        Ok(())
+    }
+
+    async fn set_enabled(&self, _user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<()> {
+        self.clients
+            .lock()
+            .unwrap()
+            .entry(identity.user_id)
+            .and_modify(|value| value.0 = enabled);
+        Ok(())
+    }
+
+    async fn delete_user(&self, identity: &ServiceIdentity) -> AppResult<()> {
+        self.clients.lock().unwrap().remove(&identity.user_id);
+        self.ports.lock().unwrap().remove(&identity.user_id);
+        Ok(())
+    }
+
+    async fn traffic(&self, identity: &ServiceIdentity) -> AppResult<XrayTraffic> {
+        Ok(self
+            .clients
+            .lock()
+            .unwrap()
+            .get(&identity.user_id)
+            .map(|value| value.1)
+            .unwrap_or_default())
+    }
+
+    async fn reset_traffic(&self, identity: &ServiceIdentity) -> AppResult<()> {
+        self.clients
+            .lock()
+            .unwrap()
+            .entry(identity.user_id)
+            .and_modify(|value| value.1 = XrayTraffic::default());
         Ok(())
     }
 }
@@ -106,7 +212,7 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     let fresh_version = sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM schema_migrations")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(fresh_version, 5);
+    assert_eq!(fresh_version, 6);
 
     // Exercise an actual v4 -> v5 upgrade, including legacy incident backfill,
     // rather than relying only on a fresh schema created entirely by v5.
@@ -143,7 +249,67 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         .bind(json!({"hostname":legacy_hostname}))
         .execute(&pool)
         .await?;
+    let legacy_users = [Uuid::new_v4(), Uuid::new_v4()];
+    for (index, legacy_user_id) in legacy_users.iter().enumerate() {
+        sqlx::query("INSERT INTO users(id,username,password_hash,role,quota_bytes,expires_at) VALUES($1,$2,'legacy-hash','user',1000,$3)")
+            .bind(legacy_user_id)
+            .bind(format!("legacy{index}"))
+            .bind(Utc::now() + Duration::days(30))
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO service_identities(user_id,vless_uuid,subscription_token,ws_path) VALUES($1,$2,$3,'/ws')",
+        )
+        .bind(legacy_user_id)
+        .bind(Uuid::new_v4())
+        .bind(random_token(32))
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO traffic_state(user_id,xray_up,xray_down,initialized) VALUES($1,111,222,true)")
+            .bind(legacy_user_id)
+            .execute(&pool)
+            .await?;
+    }
+    sqlx::query("INSERT INTO sessions(id,token_hash,csrf_token,user_id,expires_at) VALUES($1,$2,'legacy-csrf',$3,$4)")
+        .bind(Uuid::new_v4())
+        .bind(token_hash("legacy-test-session"))
+        .bind(legacy_users[0])
+        .bind(Utc::now() + Duration::days(1))
+        .execute(&pool)
+        .await?;
     mezd_panel::migrations::run(&pool).await?;
+    let backfilled = sqlx::query_as::<_, (i64, i64, i64, i32, i32, i32, i32)>(
+        "SELECT count(*),count(DISTINCT masterdnsvpn_port),count(DISTINCT masterdnsvpn_key),min(masterdnsvpn_port),max(masterdnsvpn_port),min(length(masterdnsvpn_key)),max(length(masterdnsvpn_key)) FROM service_identities",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(backfilled, (2, 2, 2, 20000, 20001, 32, 32));
+    let next_port = sqlx::query_scalar::<_, i32>("SELECT next_port FROM masterdnsvpn_port_allocator")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(next_port, 20002);
+    let dormant_port = mezd_panel::masterdnsvpn::port_for_new_identity(&pool, false).await?;
+    let allocator_after_dormant = sqlx::query_scalar::<_, i32>("SELECT next_port FROM masterdnsvpn_port_allocator")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        allocator_after_dormant, next_port,
+        "disabled MasterDnsVPN must not consume live reservations"
+    );
+    assert!(!(20000..20002).contains(&dormant_port));
+
+    let legacy_baseline = sqlx::query_as::<_, (i64, i64, bool)>(
+        "SELECT xray_up,xray_down,initialized FROM protocol_traffic_state WHERE user_id=$1 AND protocol='vless'",
+    )
+    .bind(legacy_users[0])
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(legacy_baseline, (111, 222, true));
+    let legacy_auth_method = sqlx::query_scalar::<_, String>("SELECT auth_method FROM sessions WHERE user_id=$1")
+        .bind(legacy_users[0])
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(legacy_auth_method, "cookie");
     let backfilled_endpoint =
         sqlx::query_scalar::<_, String>("SELECT sanitized_context->>'endpoint_id' FROM incidents WHERE id=$1")
             .bind(legacy_incident_id)
@@ -164,7 +330,12 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
 
     let config = AppConfig::from_env()?;
     let xray = Arc::new(MockXray::default());
-    let state = Arc::new(AppState::new(config, pool.clone(), xray.clone())?);
+    let masterdnsvpn = Arc::new(MockMasterDns::default());
+    let service = Arc::new(CompositeService {
+        xray: xray.clone(),
+        masterdnsvpn: masterdnsvpn.clone(),
+    });
+    let state = Arc::new(AppState::new(config, pool.clone(), service)?);
     let admin_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO users(id,username,password_hash,role,quota_bytes,expires_at) VALUES($1,'admin',$2,'admin',0,$3)",
@@ -207,6 +378,104 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     let login_body = body(response).await?;
     let csrf = login_body["csrf_token"].as_str().unwrap().to_owned();
 
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_ai_message_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic AI insert failure'; END; $$; CREATE TRIGGER reject_ai_message_test BEFORE INSERT ON ai_messages FOR EACH ROW EXECUTE FUNCTION reject_ai_message_test()",
+    )
+    .execute(&pool)
+    .await?;
+    let ai_request = authorized(
+        request(
+            "POST",
+            "/api/v1/admin/ai/chat",
+            json!({"message":"How do quotas work?","language":"en"}),
+        ),
+        &cookie,
+        &csrf,
+    );
+    assert_eq!(
+        app.clone().oneshot(ai_request).await?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let conversations = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_conversations")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        conversations, 0,
+        "conversation creation must roll back with its first message"
+    );
+    sqlx::raw_sql("DROP TRIGGER reject_ai_message_test ON ai_messages; DROP FUNCTION reject_ai_message_test()")
+        .execute(&pool)
+        .await?;
+    // The failed AI insert above already consumed one unit of the 20-request
+    // budget; consume the remaining 19 so the next request is rate limited.
+    for _ in 0..19 {
+        state
+            .link_limiter
+            .consume_checked(
+                &format!("ai:{admin_id}"),
+                20,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(300),
+            )
+            .unwrap();
+    }
+    let limited_ai = authorized(
+        request(
+            "POST",
+            "/api/v1/admin/ai/chat",
+            json!({"message":"How do quotas work?","language":"en"}),
+        ),
+        &cookie,
+        &csrf,
+    );
+    assert_eq!(
+        app.clone().oneshot(limited_ai).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let conversations = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_conversations")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        conversations, 0,
+        "the AI limiter must run before any conversation write"
+    );
+
+    for attempt in 0..6 {
+        let invalid_link = authorized(
+            request("POST", "/api/v1/me/telegram/link", json!({"telegram_id":-1})),
+            &cookie,
+            &csrf,
+        );
+        let response = app.clone().oneshot(invalid_link).await?;
+        assert_eq!(
+            response.status(),
+            if attempt < 5 {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            },
+            "every Telegram link attempt must consume the per-user budget"
+        );
+    }
+    let link_requests = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_link_requests")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(link_requests, 0);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/app/auth/login",
+            json!({"username":"admin","password":"admin-test-password","device_name":"Admin phone"}),
+        ))
+        .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "native app login must not expose a valid-administrator oracle"
+    );
+
     let missing_csrf = request(
         "POST",
         "/api/v1/admin/users",
@@ -235,6 +504,27 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     .bind(user_id)
     .fetch_one(&pool)
     .await?;
+    let before_failed_create = sqlx::query_scalar::<_, i32>("SELECT next_port FROM masterdnsvpn_port_allocator")
+        .fetch_one(&pool)
+        .await?;
+    let duplicate = authorized(
+        request(
+            "POST",
+            "/api/v1/admin/users",
+            json!({"username":"alice","password":"duplicate-test-password","quota_bytes":0,"expires_at":Utc::now()+Duration::days(30),"language":"en"}),
+        ),
+        &cookie,
+        &csrf,
+    );
+    assert_eq!(app.clone().oneshot(duplicate).await?.status(), StatusCode::CONFLICT);
+    let after_failed_create = sqlx::query_scalar::<_, i32>("SELECT next_port FROM masterdnsvpn_port_allocator")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        after_failed_create,
+        before_failed_create + 1,
+        "a rolled-back creation must consume its committed port reservation"
+    );
 
     let update = authorized(
         request(
@@ -325,6 +615,242 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         used_after_admin_reset, 0,
         "a reset/sync race must never restore stale usage"
     );
+
+    let create_multi = authorized(
+        request(
+            "POST",
+            "/api/v1/admin/users",
+            json!({"username":"multiproto","password":"multi-test-password","quota_bytes":0,"expires_at":Utc::now()+Duration::days(30),"language":"en"}),
+        ),
+        &cookie,
+        &csrf,
+    );
+    let response = app.clone().oneshot(create_multi).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let multi_user = body(response).await?;
+    let multi_user_id: Uuid = multi_user["user"]["id"].as_str().unwrap().parse()?;
+    let multi_uuid = sqlx::query_scalar::<_, Uuid>("SELECT vless_uuid FROM service_identities WHERE user_id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    xray.protocol_clients.lock().unwrap().insert(
+        multi_uuid,
+        vec![
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vless,
+                up: 100,
+                down: 200,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vmess,
+                up: 50,
+                down: 50,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Trojan,
+                up: 20,
+                down: 30,
+            },
+        ],
+    );
+    mezd_panel::traffic::sync_all(&state).await?;
+    let multi_used = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(multi_used, 450);
+    xray.protocol_clients.lock().unwrap().insert(
+        multi_uuid,
+        vec![
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vless,
+                up: 100,
+                down: 200,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vmess,
+                up: 5,
+                down: 5,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Trojan,
+                up: 20,
+                down: 30,
+            },
+        ],
+    );
+    mezd_panel::traffic::sync_all(&state).await?;
+    let multi_used = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        multi_used, 460,
+        "only the reset VMess counter contributes its new values"
+    );
+    xray.protocol_clients.lock().unwrap().insert(
+        multi_uuid,
+        vec![
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vless,
+                up: 110,
+                down: 210,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vmess,
+                up: 5,
+                down: 5,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Trojan,
+                up: 20,
+                down: 30,
+            },
+        ],
+    );
+    mezd_panel::traffic::sync_all(&state).await?;
+    let multi_used = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(multi_used, 480, "other protocol baselines remain independent");
+    masterdnsvpn
+        .clients
+        .lock()
+        .unwrap()
+        .insert(multi_user_id, (true, XrayTraffic { up: 7, down: 9 }));
+    mezd_panel::traffic::sync_all(&state).await?;
+    let multi_used = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(multi_used, 496, "MasterDnsVPN network counters join the same quota");
+    masterdnsvpn
+        .clients
+        .lock()
+        .unwrap()
+        .insert(multi_user_id, (true, XrayTraffic { up: 2, down: 3 }));
+    mezd_panel::traffic::sync_all(&state).await?;
+    let multi_used = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(multi_used, 501, "MasterDnsVPN reset is independent of Xray baselines");
+
+    sqlx::query("UPDATE users SET used_bytes=1000 WHERE id=$1")
+        .bind(multi_user_id)
+        .execute(&pool)
+        .await?;
+    xray.reset_failures.lock().unwrap().insert(ProxyProtocol::Vmess, 1);
+    let partial_reset = authorized(
+        request(
+            "POST",
+            &format!("/api/v1/admin/users/{multi_user_id}/reset-traffic"),
+            Value::Null,
+        ),
+        &cookie,
+        &csrf,
+    );
+    let response = app.clone().oneshot(partial_reset).await?;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let public_error = body(response).await?;
+    assert_eq!(
+        public_error["error"]["message"],
+        "An upstream service is temporarily unavailable"
+    );
+    assert!(!public_error.to_string().contains("synthetic"));
+    let used_after_partial = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        used_after_partial, 1000,
+        "a partial reset must not claim that all usage was cleared"
+    );
+    let vless_baseline = sqlx::query_as::<_, (i64, i64, bool)>(
+        "SELECT xray_up,xray_down,initialized FROM protocol_traffic_state WHERE user_id=$1 AND protocol='vless'",
+    )
+    .bind(multi_user_id)
+    .fetch_one(&pool)
+    .await?;
+    let vmess_baseline = sqlx::query_as::<_, (i64, i64, bool)>(
+        "SELECT xray_up,xray_down,initialized FROM protocol_traffic_state WHERE user_id=$1 AND protocol='vmess'",
+    )
+    .bind(multi_user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(vless_baseline, (0, 0, true));
+    assert_eq!(
+        vmess_baseline,
+        (5, 5, true),
+        "the failed protocol retains its old baseline"
+    );
+    xray.protocol_clients.lock().unwrap().insert(
+        multi_uuid,
+        vec![
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vless,
+                up: 6,
+                down: 2,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Vmess,
+                up: 8,
+                down: 7,
+            },
+            ProtocolTraffic {
+                protocol: ProxyProtocol::Trojan,
+                up: 2,
+                down: 1,
+            },
+        ],
+    );
+    mezd_panel::traffic::sync_counters(&state).await?;
+    let reconciled_usage = sqlx::query_scalar::<_, i64>("SELECT used_bytes FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        reconciled_usage, 1016,
+        "only post-reset deltas are added after partial failure"
+    );
+
+    *xray.fail_next_set_enabled.lock().unwrap() = true;
+    let failed_disable = authorized(
+        request(
+            "POST",
+            &format!("/api/v1/admin/users/{multi_user_id}/disable"),
+            Value::Null,
+        ),
+        &cookie,
+        &csrf,
+    );
+    assert_eq!(
+        app.clone().oneshot(failed_disable).await?.status(),
+        StatusCode::BAD_GATEWAY
+    );
+    let drift = sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT (sanitized_context->>'fail_closed_compensation_succeeded')::boolean FROM incidents WHERE kind='upstream_state_drift' AND sanitized_context->>'user_id'=$1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(multi_user_id.to_string())
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert_eq!(
+        drift,
+        Some(true),
+        "successful fail-closed compensation is still recorded as drift"
+    );
+    assert!(!xray.clients.lock().unwrap().get(&multi_uuid).unwrap().0);
+    let local_enabled = sqlx::query_scalar::<_, bool>("SELECT enabled FROM users WHERE id=$1")
+        .bind(multi_user_id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(
+        local_enabled,
+        "the failed local mutation rolls back while upstream remains safely disabled"
+    );
+
     let response = app
         .clone()
         .oneshot(request("GET", &format!("/s/{}", identity_before.1), Value::Null))
@@ -348,6 +874,10 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     assert!(
         !xray.clients.lock().unwrap().get(&identity_before.0).unwrap().0,
         "quota enforcement must disable the upstream UUID"
+    );
+    assert!(
+        !masterdnsvpn.clients.lock().unwrap().get(&user_id).unwrap().0,
+        "quota enforcement must stop the isolated MasterDnsVPN resolver"
     );
     let exhausted_patch = authorized(
         request(
@@ -420,6 +950,133 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         .unwrap()
         .contains(&identity_before.0.to_string()));
     assert!(configs["direct"]["uri"].as_str().unwrap().contains("go.mezd.ir"));
+    assert_eq!(configs["direct"]["protocol"], "vless");
+    let servers = configs["servers"].as_array().unwrap();
+    assert!(servers
+        .iter()
+        .any(|config| config["protocol"] == "vmess" && config["uri"].as_str().unwrap().starts_with("vmess://")));
+    assert!(servers
+        .iter()
+        .any(|config| config["protocol"] == "trojan" && config["uri"].as_str().unwrap().starts_with("trojan://")));
+    let master = servers
+        .iter()
+        .find(|config| config["protocol"] == "masterdnsvpn")
+        .expect("MasterDnsVPN profile");
+    let master_payload: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD.decode(master["uri"].as_str().unwrap().strip_prefix("masterdnsvpn://").unwrap())?,
+    )?;
+    let master_port = master_payload["resolvers"][0]
+        .as_str()
+        .unwrap()
+        .strip_prefix("192.0.2.10:")
+        .unwrap()
+        .parse::<i32>()?;
+    assert_eq!(
+        master_port,
+        masterdnsvpn.ports.lock().unwrap().get(&user_id).copied().unwrap()
+    );
+    assert_eq!(master_payload["encryption"]["id"], 5);
+    assert_eq!(master_payload["domains"][0], "d.mezd.ir");
+    let identity_master_before = sqlx::query_as::<_, (String, i32)>(
+        "SELECT masterdnsvpn_key,masterdnsvpn_port FROM service_identities WHERE user_id=$1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(master_payload["encryption"]["key"], identity_master_before.0);
+    assert_eq!(master_port, identity_master_before.1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/app/auth/login",
+            json!({"username":"alice","password":"alice-test-password","device_name":"Alice Linux"}),
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+    let app_auth = body(response).await?;
+    let app_token = app_auth["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(app_auth["token_type"], "Bearer");
+    assert_eq!(app_auth["user"]["id"], user_id.to_string());
+
+    let mut bearer_configs = request("GET", "/api/v1/me/configs", Value::Null);
+    bearer_configs
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {app_token}").parse()?);
+    assert_eq!(app.clone().oneshot(bearer_configs).await?.status(), StatusCode::OK);
+
+    // Configuration generation caches a successful reconciliation in this
+    // process; the periodic worker must still bypass that cache and restore
+    // clients that disappeared from an upstream out-of-band.
+    xray.clients.lock().unwrap().remove(&identity_before.0);
+    masterdnsvpn.clients.lock().unwrap().remove(&user_id);
+    state.reconcile_protocols_ready(user_id).await?;
+    assert!(
+        xray.clients.lock().unwrap().contains_key(&identity_before.0),
+        "forced reconciliation must restore the Xray client"
+    );
+    assert!(
+        masterdnsvpn.clients.lock().unwrap().contains_key(&user_id),
+        "forced reconciliation must restore the MasterDnsVPN resolver"
+    );
+
+    // A Bearer token is not a cookie and needs no CSRF header. The server must
+    // still bind it to the same user and reject it for administrative RBAC.
+    let mut bearer_language = request("POST", "/api/v1/me/language", json!({"language":"fa"}));
+    bearer_language
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {app_token}").parse()?);
+    assert_eq!(app.clone().oneshot(bearer_language).await?.status(), StatusCode::OK);
+    let mut bearer_admin = request("GET", "/api/v1/admin/users", Value::Null);
+    bearer_admin
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {app_token}").parse()?);
+    assert_eq!(app.clone().oneshot(bearer_admin).await?.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/app/auth/login",
+            json!({"username":"alice","password":"alice-test-password","device_name":"Alice Android"}),
+        ))
+        .await?;
+    let second_app_auth = body(response).await?;
+    let second_app_token = second_app_auth["access_token"].as_str().unwrap().to_owned();
+    let second_session_id = second_app_auth["session_id"].as_str().unwrap();
+    let mut session_list = request("GET", "/api/v1/me/sessions", Value::Null);
+    session_list
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {app_token}").parse()?);
+    let response = app.clone().oneshot(session_list).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session_list = body(response).await?;
+    let sessions = session_list["sessions"].as_array().unwrap();
+    assert!(sessions.len() >= 3);
+    assert_eq!(sessions.iter().filter(|session| session["current"] == true).count(), 1);
+    assert!(sessions.iter().any(|session| session["device_name"] == "Alice Linux"));
+    let mut revoke_second = request(
+        "DELETE",
+        &format!("/api/v1/me/sessions/{second_session_id}"),
+        Value::Null,
+    );
+    revoke_second
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {app_token}").parse()?);
+    assert_eq!(app.clone().oneshot(revoke_second).await?.status(), StatusCode::OK);
+    let mut revoked_token = request("GET", "/api/v1/auth/me", Value::Null);
+    revoked_token
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {second_app_token}").parse()?);
+    assert_eq!(
+        app.clone().oneshot(revoked_token).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     let response = app
         .clone()
@@ -429,6 +1086,12 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     let subscription = body(response).await?;
     let decoded = String::from_utf8(STANDARD.decode(subscription.as_str().unwrap())?)?;
     assert!(decoded.contains("go.mezd.ir"));
+    assert!(decoded.contains("vmess://"));
+    assert!(decoded.contains("trojan://"));
+    assert!(
+        !decoded.contains("masterdnsvpn://"),
+        "custom DNS profiles stay out of generic Xray subscriptions"
+    );
 
     let mut forbidden = request("GET", "/api/v1/admin/users", Value::Null);
     forbidden.headers_mut().insert(header::COOKIE, user_cookie.parse()?);
@@ -451,6 +1114,14 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         StatusCode::UNAUTHORIZED,
         "a password reset must revoke every existing session"
     );
+    let mut old_app_session = request("GET", "/api/v1/auth/me", Value::Null);
+    old_app_session
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {app_token}").parse()?);
+    assert_eq!(
+        app.clone().oneshot(old_app_session).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
     let response = app
         .clone()
         .oneshot(request(
@@ -471,6 +1142,27 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         .to_owned();
     let user_auth = body(response).await?;
     let user_csrf = user_auth["csrf_token"].as_str().unwrap().to_owned();
+    for attempt in 0..6 {
+        let wrong_change = authorized(
+            request(
+                "POST",
+                "/api/v1/auth/password",
+                json!({"current_password":"definitely-wrong-password","new_password":"another-renewed-password"}),
+            ),
+            &user_cookie,
+            &user_csrf,
+        );
+        let response = app.clone().oneshot(wrong_change).await?;
+        assert_eq!(
+            response.status(),
+            if attempt < 5 {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            },
+            "password verification must be rate limited per account"
+        );
+    }
     let identity_after_password = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT vless_uuid,subscription_token FROM service_identities WHERE user_id=$1",
     )
@@ -478,6 +1170,13 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     .fetch_one(&pool)
     .await?;
     assert_eq!(identity_before, identity_after_password);
+    let identity_master_after = sqlx::query_as::<_, (String, i32)>(
+        "SELECT masterdnsvpn_key,masterdnsvpn_port FROM service_identities WHERE user_id=$1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(identity_master_before, identity_master_after);
 
     let nonce = random_token(32);
     sqlx::query("INSERT INTO telegram_link_requests(id,user_id,telegram_id,action,nonce_hash,expires_at) VALUES($1,$2,$3,'link',$4,$5)")
@@ -623,6 +1322,61 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     .await?;
     assert_eq!(pending, 0, "web unlink revokes all outstanding requests");
 
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/app/auth/login",
+            json!({"username":"alice","password":"alice-renewed-password","device_name":"Revocation primary"}),
+        ))
+        .await?;
+    let primary_native = body(response).await?;
+    let primary_token = primary_native["access_token"].as_str().unwrap().to_owned();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/app/auth/login",
+            json!({"username":"alice","password":"alice-renewed-password","device_name":"Revocation secondary"}),
+        ))
+        .await?;
+    let secondary_native = body(response).await?;
+    let secondary_token = secondary_native["access_token"].as_str().unwrap().to_owned();
+    let mut revoke_others = request("POST", "/api/v1/me/sessions/revoke-others", Value::Null);
+    revoke_others
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {primary_token}").parse()?);
+    assert_eq!(app.clone().oneshot(revoke_others).await?.status(), StatusCode::OK);
+    let mut revoked_secondary = request("GET", "/api/v1/auth/me", Value::Null);
+    revoked_secondary
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {secondary_token}").parse()?);
+    assert_eq!(
+        app.clone().oneshot(revoked_secondary).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut revoked_browser = request("GET", "/api/v1/auth/me", Value::Null);
+    revoked_browser
+        .headers_mut()
+        .insert(header::COOKIE, user_cookie.parse()?);
+    assert_eq!(
+        app.clone().oneshot(revoked_browser).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut native_logout = request("POST", "/api/v1/auth/logout", Value::Null);
+    native_logout
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {primary_token}").parse()?);
+    assert_eq!(app.clone().oneshot(native_logout).await?.status(), StatusCode::OK);
+    let mut logged_out = request("GET", "/api/v1/auth/me", Value::Null);
+    logged_out
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {primary_token}").parse()?);
+    assert_eq!(
+        app.clone().oneshot(logged_out).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     sqlx::query("INSERT INTO telegram_updates(update_id) VALUES(555)")
         .execute(&pool)
         .await?;
@@ -649,6 +1403,10 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
     assert!(
         !xray.clients.lock().unwrap().get(&identity_before.0).unwrap().0,
         "expiry enforcement must disable the upstream UUID"
+    );
+    assert!(
+        !masterdnsvpn.clients.lock().unwrap().get(&user_id).unwrap().0,
+        "expiry enforcement must stop the isolated MasterDnsVPN resolver"
     );
     let extend = authorized(
         request(
@@ -794,6 +1552,47 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         "stale probe results must not retire a newer tunnel"
     );
 
+    // A superseded candidate stays fenced even when its failed row is
+    // requeued for a retry, but a never-activated failed candidate with the
+    // newest generation may be re-probed and activated (transient probe
+    // failures must not permanently burn the supervisor's hostname).
+    let fenced_retry = mezd_panel::tunnel::requeue_failed(&pool, delayed_old.id).await?;
+    assert_eq!(fenced_retry.status, "probing");
+    assert!(
+        mezd_panel::tunnel::activate_probed(&state, &fenced_retry)
+            .await
+            .is_err(),
+        "a requeued superseded candidate must remain generation-fenced"
+    );
+    let retry_hostname = format!("{}.trycloudflare.com", Uuid::new_v4().simple());
+    let failed_candidate = sqlx::query_as::<_, mezd_panel::domain::TunnelEndpoint>(
+        "INSERT INTO tunnel_endpoints(id,quick_hostname,upstream_hostname,status) VALUES($1,$2,'t.go.mezd.ir','failed') RETURNING *",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&retry_hostname)
+    .fetch_one(&pool)
+    .await?;
+    let retried = mezd_panel::tunnel::requeue_failed(&pool, failed_candidate.id).await?;
+    let activated_retry = mezd_panel::tunnel::activate_probed(&state, &retried).await?;
+    assert_eq!(activated_retry.status, "active");
+    assert_eq!(
+        mezd_panel::tunnel::active(&pool).await?.unwrap().id,
+        failed_candidate.id,
+        "a re-probed failed candidate activates without touching Direct"
+    );
+    assert!(
+        mezd_panel::tunnel::requeue_failed(&pool, old_endpoint.id)
+            .await
+            .is_err(),
+        "a retired hostname can never be requeued"
+    );
+    sqlx::query("UPDATE tunnel_endpoints SET status='retired',retired_at=now() WHERE status='active'")
+        .execute(&pool)
+        .await?;
+
+    let allocator_before_delete = sqlx::query_scalar::<_, i32>("SELECT next_port FROM masterdnsvpn_port_allocator")
+        .fetch_one(&pool)
+        .await?;
     let delete = authorized(
         request("DELETE", &format!("/api/v1/admin/users/{user_id}"), Value::Null),
         &cookie,
@@ -804,11 +1603,42 @@ async fn real_postgres_auth_user_and_stable_config_flow() -> anyhow::Result<()> 
         !xray.clients.lock().unwrap().contains_key(&identity_before.0),
         "deletion must remove the upstream client"
     );
+    assert!(
+        !masterdnsvpn.clients.lock().unwrap().contains_key(&user_id),
+        "deletion must remove the isolated MasterDnsVPN resolver"
+    );
     let remaining = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users WHERE id=$1")
         .bind(user_id)
         .fetch_one(&pool)
         .await?;
     assert_eq!(remaining, 0);
+    let allocator_after_delete = sqlx::query_scalar::<_, i32>("SELECT next_port FROM masterdnsvpn_port_allocator")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(allocator_after_delete, allocator_before_delete);
+    let replacement = authorized(
+        request(
+            "POST",
+            "/api/v1/admin/users",
+            json!({"username":"postdelete","password":"postdelete-test-password","quota_bytes":0,"expires_at":Utc::now()+Duration::days(30),"language":"en"}),
+        ),
+        &cookie,
+        &csrf,
+    );
+    let response = app.clone().oneshot(replacement).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replacement = body(response).await?;
+    let replacement_id: Uuid = replacement["user"]["id"].as_str().unwrap().parse()?;
+    let replacement_port =
+        sqlx::query_scalar::<_, i32>("SELECT masterdnsvpn_port FROM service_identities WHERE user_id=$1")
+            .bind(replacement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(replacement_port, allocator_before_delete);
+    assert!(
+        replacement_port > identity_master_after.1,
+        "deleted ports and resolver UIDs are never reused"
+    );
 
     let oversized_username = format!("x{}", "a".repeat(100_000));
     let response = app
@@ -858,10 +1688,17 @@ fn configure_env(database_url: &str) {
         ("XRAY_USERNAME", "test"),
         ("XRAY_PASSWORD", "test-password"),
         ("XRAY_INBOUND_ID", "1"),
+        ("XRAY_VMESS_INBOUND_ID", "2"),
+        ("XRAY_TROJAN_INBOUND_ID", "3"),
         ("TELEGRAM_WEBHOOK_SECRET", "test-webhook-secret"),
         ("TUNNEL_INGEST_SECRET", "test-tunnel-secret"),
         ("DIRECT_HOST", "go.mezd.ir"),
         ("TUNNEL_UPSTREAM_HOST", "t.go.mezd.ir"),
+        ("MASTERDNSVPN_ENABLED", "true"),
+        ("MASTERDNSVPN_DOMAIN", "d.mezd.ir"),
+        ("MASTERDNSVPN_PUBLIC_IP", "192.0.2.10"),
+        ("MASTERDNSVPN_AGENT_URL", "http://127.0.0.1:9090"),
+        ("MASTERDNSVPN_AGENT_SECRET", "test-masterdnsvpn-agent-secret-32"),
         ("AI_ASSISTANT_ENABLED", "false"),
     ];
     for (key, value) in values {

@@ -99,6 +99,8 @@ pub struct ServiceIdentity {
     pub vless_uuid: Uuid,
     pub subscription_token: String,
     pub ws_path: String,
+    pub masterdnsvpn_key: String,
+    pub masterdnsvpn_port: i32,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
 }

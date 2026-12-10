@@ -1,4 +1,4 @@
-FROM rust:1.100-bookworm AS builder
+FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -6,7 +6,7 @@ COPY migrations ./migrations
 COPY prompts ./prompts
 RUN cargo build --locked --release
 
-FROM node:24-bookworm-slim AS runtime
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS runtime
 ARG OPENCODE_VERSION=2.4.3
 ARG ROUTER_VERSION=0.5.123
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \

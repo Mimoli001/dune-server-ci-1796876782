@@ -17,6 +17,22 @@ pub fn spawn(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -> Vec<J
             tokio::select! {_ = interval.tick()=>{if let Err(error)=traffic::sync_all(&traffic_state).await{tracing::error!(%error,"traffic worker failed");}},_=traffic_shutdown.changed()=>break}
         }
     });
+    let reconciliation_state = state.clone();
+    let mut reconciliation_shutdown = shutdown.clone();
+    let reconciliation_worker = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    if let Err(error) = crate::masterdnsvpn::sync_existing_users(&reconciliation_state).await {
+                        tracing::warn!(%error, "protocol reconciliation worker failed");
+                    }
+                },
+                _ = reconciliation_shutdown.changed() => break,
+            }
+        }
+    });
     let cleanup_state = state.clone();
     let mut cleanup_shutdown = shutdown.clone();
     let cleanup_worker = tokio::spawn(async move {
@@ -45,7 +61,7 @@ pub fn spawn(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -> Vec<J
                         observed_hostname = endpoint.quick_hostname.clone();
                         failures = 0;
                     }
-                    if let Err(error)=tunnel::probe(&endpoint.quick_hostname,&tunnel_state.http).await{
+                    if let Err(error)=tunnel::probe(&endpoint.quick_hostname,&tunnel_state.config.default_ws_path,&tunnel_state.http).await{
                         failures = failures.saturating_add(1);
                         tracing::warn!(hostname=%endpoint.quick_hostname,%error,consecutive_failures=failures,"active quick tunnel probe failed");
                         match tunnel::record_probe_failure(&tunnel_state,&endpoint).await {
@@ -84,7 +100,13 @@ pub fn spawn(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -> Vec<J
             }
         }
     });
-    let mut workers = vec![traffic_worker, cleanup_worker, tunnel_worker, notification_worker];
+    let mut workers = vec![
+        traffic_worker,
+        reconciliation_worker,
+        cleanup_worker,
+        tunnel_worker,
+        notification_worker,
+    ];
     if let Some(path) = std::env::var_os("XRAY_ACCESS_LOG_PATH").filter(|path| !path.is_empty()) {
         let access_state = state.clone();
         let access_shutdown = shutdown.clone();

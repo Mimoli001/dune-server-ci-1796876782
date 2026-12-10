@@ -7,17 +7,20 @@ usage() {
 Usage: BACKUP_PASSPHRASE_FILE=/path/to/passphrase checkpoint-restore.sh [--yes] ARCHIVE.tar.gz.gpg
 
 Verifies and decrypts a checkpoint, then replaces BOTH the configured
-PostgreSQL database and /etc/x-ui/x-ui.db. This is destructive. The backend and
-3x-ui are stopped during the data restore. Afterward they are started for health
-verification; a data-restore failure leaves them stopped, while a health failure
-is recorded and requires manual investigation before recovery is declared.
+PostgreSQL database and /etc/x-ui/x-ui.db. This is destructive. The backend,
+3x-ui and any detected local MasterDnsVPN agent are stopped. Host resolvers are
+quiesced, final counters collected, host-only state erased and fresh counter
+baselines initialized before the restored database can rebuild accounts.
+Afterward previously running services are started for health verification; a
+data-restore failure leaves writers stopped and MasterDnsVPN restore-tombstoned.
 
 The archive's .sha256 sidecar is verified when present. Internal checksums are
 always verified. Previously running services must become healthy before success
 is reported. --yes skips the interactive RESTORE confirmation.
 Environment: COMPOSE_FILE, COMPOSE_ENV_FILE, TMPDIR, BACKUP_PASSPHRASE_FILE,
 RESTORE_HEALTH_TIMEOUT_SECONDS (default 180), RESTORE_HEALTH_INTERVAL_SECONDS
-(default 2).
+(default 2), MASTERDNSVPN_RESTORE_ENABLED=auto|true|false and the documented
+MASTERDNSVPN_STATE_DIR/AGENT_SCRIPT/AGENT_SERVICE/BINARY/NFT_BIN overrides.
 USAGE
 }
 
@@ -36,7 +39,7 @@ fi
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/checkpoint-common.sh"
 require_commands docker gpg tar sha256sum mktemp stat date basename grep wc python3 sed sleep
 require_passphrase_file
-SUPPORTED_SCHEMA_VERSION=5
+SUPPORTED_SCHEMA_VERSION=6
 RESTORE_HEALTH_TIMEOUT_SECONDS=${RESTORE_HEALTH_TIMEOUT_SECONDS:-180}
 RESTORE_HEALTH_INTERVAL_SECONDS=${RESTORE_HEALTH_INTERVAL_SECONDS:-2}
 [[ $RESTORE_HEALTH_TIMEOUT_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] \
@@ -58,6 +61,67 @@ fi
 make_work_dir
 RESTORE_STARTED=0
 RESTORE_SUCCEEDED=0
+MASTERDNSVPN_RESTORE_ENABLED=${MASTERDNSVPN_RESTORE_ENABLED:-auto}
+MASTERDNSVPN_STATE_DIR=${MASTERDNSVPN_STATE_DIR:-/var/lib/mezd/masterdnsvpn}
+MASTERDNSVPN_AGENT_SCRIPT=${MASTERDNSVPN_AGENT_SCRIPT:-$ROOT_DIR/deploy/masterdnsvpn/agent.py}
+MASTERDNSVPN_AGENT_SERVICE=${MASTERDNSVPN_AGENT_SERVICE:-mezd-masterdnsvpn-agent.service}
+MASTERDNSVPN_BINARY=${MASTERDNSVPN_BINARY:-/opt/mezd/masterdnsvpn/masterdnsvpn-server}
+MASTERDNSVPN_NFT_BIN=${MASTERDNSVPN_NFT_BIN:-nft}
+MASTERDNSVPN_AGENT_WAS_RUNNING=0
+MASTERDNSVPN_RESTORE_PREPARED=0
+case "$MASTERDNSVPN_RESTORE_ENABLED" in
+    auto|true|false) ;;
+    *) die "MASTERDNSVPN_RESTORE_ENABLED must be auto, true or false" ;;
+esac
+
+masterdnsvpn_restore_required() {
+    [ "$SCHEMA_VERSION" -ge 6 ] || return 1
+    case "$MASTERDNSVPN_RESTORE_ENABLED" in
+        true) return 0 ;;
+        false) return 1 ;;
+        auto) [ -d "$MASTERDNSVPN_STATE_DIR" ] ;;
+    esac
+}
+
+run_masterdnsvpn_agent() {
+    MASTERDNSVPN_STATE_DIR="$MASTERDNSVPN_STATE_DIR" \
+        MASTERDNSVPN_BINARY="$MASTERDNSVPN_BINARY" \
+        MASTERDNSVPN_NFT_BIN="$MASTERDNSVPN_NFT_BIN" \
+        python3 "$MASTERDNSVPN_AGENT_SCRIPT" "$@"
+}
+
+prepare_masterdnsvpn_restore() {
+    masterdnsvpn_restore_required || return 0
+    require_commands systemctl
+    [ -r "$MASTERDNSVPN_AGENT_SCRIPT" ] || die "MasterDnsVPN agent script is not readable: $MASTERDNSVPN_AGENT_SCRIPT"
+    log "Stopping the MasterDnsVPN agent and quiescing every host resolver"
+    if systemctl is-active --quiet "$MASTERDNSVPN_AGENT_SERVICE"; then
+        MASTERDNSVPN_AGENT_WAS_RUNNING=1
+    fi
+    systemctl stop "$MASTERDNSVPN_AGENT_SERVICE"
+    # The agent writes its global restore tombstone before stopping a resolver.
+    # The final counter report contains counters only, never keys or profiles.
+    run_masterdnsvpn_agent prepare-restore > "$WORK_DIR/masterdnsvpn-prepare-counters.json"
+    chmod 0600 "$WORK_DIR/masterdnsvpn-prepare-counters.json"
+    MASTERDNSVPN_RESTORE_PREPARED=1
+}
+
+finish_masterdnsvpn_restore() {
+    [ "$MASTERDNSVPN_RESTORE_PREPARED" -eq 1 ] || return 0
+    log "Removing host-only MasterDnsVPN accounts and resetting their restored counter baselines"
+    run_masterdnsvpn_agent finish-restore > "$WORK_DIR/masterdnsvpn-final-counters.json"
+    chmod 0600 "$WORK_DIR/masterdnsvpn-final-counters.json"
+    # Host nftables generations are gone. Reinitialize only MasterDnsVPN
+    # baselines so fresh counters cannot be diffed against pre-restore values.
+    "${COMPOSE[@]}" exec -T postgres sh -c \
+        "psql --username=\"\$POSTGRES_USER\" --dbname=\"\$POSTGRES_DB\" --no-psqlrc --tuples-only --no-align --command=\"UPDATE protocol_traffic_state SET xray_up=0,xray_down=0,initialized=false WHERE protocol='masterdnsvpn'\""
+}
+
+restart_masterdnsvpn_agent() {
+    [ "$MASTERDNSVPN_RESTORE_PREPARED" -eq 1 ] && [ "$MASTERDNSVPN_AGENT_WAS_RUNNING" -eq 1 ] || return 0
+    log "Starting the empty MasterDnsVPN agent; restored database rows are now authoritative"
+    systemctl start "$MASTERDNSVPN_AGENT_SERVICE"
+}
 
 wait_for_service_health() {
     local service=$1 container_id status=unknown
@@ -93,8 +157,13 @@ wait_for_restored_services() {
 cleanup() {
     local rc=$?
     trap - EXIT
+    if [ "$RESTORE_SUCCEEDED" -eq 1 ]; then
+        restart_masterdnsvpn_agent || rc=1
+    elif [ "$MASTERDNSVPN_RESTORE_PREPARED" -eq 1 ]; then
+        log "MasterDnsVPN remains quiesced with its restore tombstone because restore did not complete"
+    fi
     if [ "$WRITERS_STOPPED" -eq 1 ]; then
-        if [ "$RESTORE_SUCCEEDED" -eq 1 ]; then
+        if [ "$RESTORE_SUCCEEDED" -eq 1 ] && [ "$rc" -eq 0 ]; then
             restart_writers || rc=1
         else
             log "Backend and 3x-ui remain stopped because restore did not complete"
@@ -216,9 +285,13 @@ XUI_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$XUI_CONTAINER")
 
 RESTORE_STARTED=1
 stop_writers
-log "Recreating the configured PostgreSQL database"
+prepare_masterdnsvpn_restore
+log "Dropping the configured PostgreSQL database"
 "${COMPOSE[@]}" exec -T postgres sh -c \
-    'dropdb --username="$POSTGRES_USER" --if-exists --force -- "$POSTGRES_DB" && createdb --username="$POSTGRES_USER" --owner="$POSTGRES_USER" -- "$POSTGRES_DB"'
+    'exec dropdb --username="$POSTGRES_USER" --if-exists --force -- "$POSTGRES_DB"'
+log "Creating the empty configured PostgreSQL database"
+"${COMPOSE[@]}" exec -T postgres sh -c \
+    'exec createdb --username="$POSTGRES_USER" --owner="$POSTGRES_USER" -- "$POSTGRES_DB"'
 log "Restoring PostgreSQL"
 "${COMPOSE[@]}" exec -T postgres sh -c \
     'exec pg_restore --exit-on-error --no-owner --no-privileges --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
@@ -228,5 +301,6 @@ log "Replacing the 3x-ui SQLite database and removing stale SQLite journal files
 docker cp --quiet "$PAYLOAD/x-ui.db" "$XUI_CONTAINER:/etc/x-ui/x-ui.db"
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
     --volumes-from "$XUI_CONTAINER" --entrypoint bash "$XUI_IMAGE" -c \
-    'rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm && chmod 0600 /etc/x-ui/x-ui.db'
+    'rm -f -- /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm && chmod 0600 /etc/x-ui/x-ui.db'
+finish_masterdnsvpn_restore
 RESTORE_SUCCEEDED=1

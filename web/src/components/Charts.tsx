@@ -36,7 +36,8 @@ export function UsageChart({ samples }: { samples: UsageSample[] }) {
 
   return (
     <div className="usage-chart" dir="ltr">
-      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${t('overview.usage')}: ${t('overview.upload')} ${t('overview.download')}`} preserveAspectRatio="xMidYMid meet">
+      <p className="chart-range" dir={language === 'fa' ? 'rtl' : 'ltr'}>{t('overview.daily30')}</p>
+      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${t('overview.daily30')}: ${t('overview.upload')}, ${t('overview.download')}`} preserveAspectRatio="xMidYMid meet">
         <defs><linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#72e6bd" stopOpacity=".22"/><stop offset="1" stopColor="#72e6bd" stopOpacity="0"/></linearGradient></defs>
         {Array.from({ length: 5 }, (_, index) => {
           const lineY = padding.top + (index / 4) * plotHeight;
@@ -49,9 +50,19 @@ export function UsageChart({ samples }: { samples: UsageSample[] }) {
         {samples.map((sample, index) => <g key={`${sample.bucket}-${index}`}>
           <circle className="chart-point chart-download-fill" cx={x(index)} cy={y(sample.download_bytes)} r="3.5"><title>{`${formatDate(sample.bucket, language, true)} · ${t('overview.download')}: ${formatBytes(sample.download_bytes, language)}`}</title></circle>
           <circle className="chart-point chart-upload-fill" cx={x(index)} cy={y(sample.upload_bytes)} r="3"><title>{`${formatDate(sample.bucket, language, true)} · ${t('overview.upload')}: ${formatBytes(sample.upload_bytes, language)}`}</title></circle>
-          {(index % labelStep === 0 || index === samples.length - 1) && <text className="chart-axis-label" x={x(index)} y={height - 14} textAnchor="middle">{new Intl.DateTimeFormat(language === 'fa' ? 'fa-IR' : 'en-US', { month: 'short', day: 'numeric' }).format(new Date(sample.bucket))}</text>}
+          {(index % labelStep === 0 || index === samples.length - 1) && <text className="chart-axis-label" x={x(index)} y={height - 14} textAnchor="middle">{Number.isNaN(new Date(sample.bucket).getTime()) ? t('common.unknown') : new Intl.DateTimeFormat(language === 'fa' ? 'fa-IR' : 'en-US', { month: 'short', day: 'numeric' }).format(new Date(sample.bucket))}</text>}
         </g>)}
       </svg>
+      <details className="chart-data" dir={language === 'fa' ? 'rtl' : 'ltr'}>
+        <summary>{t('overview.chartData')}</summary>
+        <div className="table-scroll">
+          <table className="data-table chart-data-table">
+            <caption>{t('overview.daily30')}</caption>
+            <thead><tr><th scope="col">{t('audit.date')}</th><th scope="col">{t('overview.upload')}</th><th scope="col">{t('overview.download')}</th></tr></thead>
+            <tbody>{samples.map((sample, index) => <tr key={`data-${sample.bucket}-${index}`}><th scope="row">{formatDate(sample.bucket, language, true)}</th><td>{formatBytes(sample.upload_bytes, language)}</td><td>{formatBytes(sample.download_bytes, language)}</td></tr>)}</tbody>
+          </table>
+        </div>
+      </details>
     </div>
   );
 }

@@ -4,7 +4,7 @@ use crate::{
     domain::{
         validate_language, validate_quota, CreateUserRequest, Role, ServiceIdentity, UpdateUserRequest, UserRecord,
     },
-    security::{hash_password, random_token, validate_password, validate_username},
+    security::{hash_password_bounded, random_masterdnsvpn_key, random_token, validate_password, validate_username},
     subscription,
     tunnel::{self, TunnelIngestRequest},
     AppError, AppResult, AppState,
@@ -46,25 +46,31 @@ pub async fn create_user(
     if request.expires_at <= Utc::now() {
         return Err(AppError::BadRequest("expires_at must be in the future".into()));
     }
-    let password_hash = hash_password(&request.password)?;
+    let password_hash = hash_password_bounded(request.password, state.password_semaphore.clone()).await?;
     let id = Uuid::new_v4();
+    let masterdnsvpn_port =
+        crate::masterdnsvpn::port_for_new_identity(&state.pool, state.config.masterdnsvpn_enabled).await?;
+    let mut transaction = state.pool.begin().await?;
     let identity = ServiceIdentity {
         user_id: id,
         vless_uuid: Uuid::new_v4(),
         subscription_token: random_token(32),
         ws_path: state.config.default_ws_path.clone(),
+        masterdnsvpn_key: random_masterdnsvpn_key(),
+        masterdnsvpn_port,
         created_at: Utc::now(),
         revoked_at: None,
     };
-    let mut transaction = state.pool.begin().await?;
     let user = sqlx::query_as::<_, UserRecord>(
         "INSERT INTO users (id,username,password_hash,role,quota_bytes,expires_at,language) VALUES ($1,$2,$3,'user',$4,$5,$6) RETURNING *"
     ).bind(id).bind(username).bind(password_hash).bind(request.quota_bytes).bind(request.expires_at).bind(&request.language).fetch_one(&mut *transaction).await.map_err(map_unique)?;
-    sqlx::query("INSERT INTO service_identities (user_id,vless_uuid,subscription_token,ws_path) VALUES ($1,$2,$3,$4)")
+    sqlx::query("INSERT INTO service_identities (user_id,vless_uuid,subscription_token,ws_path,masterdnsvpn_key,masterdnsvpn_port) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(id)
         .bind(identity.vless_uuid)
         .bind(&identity.subscription_token)
         .bind(&identity.ws_path)
+        .bind(&identity.masterdnsvpn_key)
+        .bind(identity.masterdnsvpn_port)
         .execute(&mut *transaction)
         .await?;
     sqlx::query("INSERT INTO traffic_state (user_id) VALUES ($1)")
@@ -75,18 +81,26 @@ pub async fn create_user(
         // The upstream may have applied the mutation before a timeout or malformed
         // response. Best-effort deletion/disabled tombstoning prevents an orphan
         // enabled UUID even though the local transaction is rolled back.
-        if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
-            tracing::error!(%compensation_error,user_id=%id,"upstream client compensation failed; incident recorded");
-            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
-                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+        let compensation = state.xray.delete_user(&user, &identity).await;
+        if let Err(compensation_error) = &compensation {
+            tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%id,"upstream client compensation failed");
+        }
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, user.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
         }
         return Err(error);
     }
     if let Err(error) = transaction.commit().await {
-        if let Err(compensation_error) = state.xray.delete_user(&user, &identity).await {
-            tracing::error!(%compensation_error,user_id=%id,"upstream client compensation failed; incident recorded");
-            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_orphan_client','critical','open',$2)")
-                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"vless_uuid":identity.vless_uuid})).execute(&state.pool).await;
+        let compensation = state.xray.delete_user(&user, &identity).await;
+        if let Err(compensation_error) = &compensation {
+            tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%id,"upstream client compensation failed");
+        }
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, user.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
         }
         return Err(AppError::Database(error));
     }
@@ -144,18 +158,26 @@ pub async fn update_user(
     let mut compensation_user = existing.clone();
     compensation_user.enabled = existing.enabled && user.enabled;
     if let Err(error) = state.xray.sync_user(&user, &identity).await {
-        if let Err(compensation_error) = state.xray.sync_user(&compensation_user, &identity).await {
-            tracing::error!(%compensation_error,user_id=%id,"upstream update compensation failed; incident recorded");
-            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
-                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"expected_enabled":existing.enabled})).execute(&state.pool).await;
+        let compensation = state.xray.sync_user(&compensation_user, &identity).await;
+        if let Err(compensation_error) = &compensation {
+            tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%id,"upstream update compensation failed");
+        }
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, existing.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
         }
         return Err(error);
     }
     if let Err(error) = transaction.commit().await {
-        if let Err(compensation_error) = state.xray.sync_user(&compensation_user, &identity).await {
-            tracing::error!(%compensation_error,user_id=%id,"upstream commit compensation failed; incident recorded");
-            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
-                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"expected_enabled":existing.enabled})).execute(&state.pool).await;
+        let compensation = state.xray.sync_user(&compensation_user, &identity).await;
+        if let Err(compensation_error) = &compensation {
+            tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%id,"upstream commit compensation failed");
+        }
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, existing.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
         }
         return Err(AppError::Database(error));
     }
@@ -197,7 +219,12 @@ pub async fn delete_user(
         return Err(AppError::Database(error));
     }
     if let Err(error) = transaction.commit().await {
-        let _ = state.xray.delete_user(&user, &identity).await;
+        let compensation = state.xray.delete_user(&user, &identity).await;
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, user.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
+        }
         return Err(AppError::Database(error));
     }
     write_audit(&state.pool, actor.user.id, "user.delete", Some(id), json!({})).await?;
@@ -217,7 +244,7 @@ pub async fn reset_password(
     let actor = admin(&state, &headers).await?;
     auth::require_csrf(&state, &headers, &actor)?;
     ensure_regular_user(&state.pool, id).await?;
-    let hash = hash_password(&request.new_password)?;
+    let hash = hash_password_bounded(request.new_password, state.password_semaphore.clone()).await?;
     auth::update_password_and_revoke_sessions(&state.pool, id, hash).await?;
     write_audit(&state.pool, actor.user.id, "user.password_reset", Some(id), json!({})).await?;
     Ok(Json(json!({"ok":true})))
@@ -255,10 +282,14 @@ async fn set_enabled(state: Arc<AppState>, id: Uuid, headers: HeaderMap, enabled
     }
     let identity = subscription::identity_for_user(&state.pool, id).await?;
     if let Err(error) = state.xray.set_enabled(&user, &identity, enabled).await {
-        if let Err(compensation_error) = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await {
-            tracing::error!(%compensation_error,user_id=%id,"upstream enable-state compensation failed; incident recorded");
-            let _ = sqlx::query("INSERT INTO incidents(id,kind,severity,status,sanitized_context) VALUES($1,'upstream_state_drift','critical','open',$2)")
-                .bind(Uuid::new_v4()).bind(json!({"user_id":id,"expected_enabled":user.enabled})).execute(&state.pool).await;
+        let compensation = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+        if let Err(compensation_error) = &compensation {
+            tracing::error!(error=%compensation_error.admin_diagnostic(),user_id=%id,"upstream enable-state compensation failed");
+        }
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, user.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
         }
         return Err(error);
     }
@@ -268,11 +299,21 @@ async fn set_enabled(state: Arc<AppState>, id: Uuid, headers: HeaderMap, enabled
         .execute(&mut *transaction)
         .await
     {
-        let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+        let compensation = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, user.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
+        }
         return Err(AppError::Database(error));
     }
     if let Err(error) = transaction.commit().await {
-        let _ = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+        let compensation = state.xray.set_enabled(&user, &identity, user.enabled && enabled).await;
+        if let Err(incident_error) =
+            crate::traffic::record_upstream_drift(&state.pool, id, user.enabled, compensation.is_ok()).await
+        {
+            tracing::error!(%incident_error,user_id=%id,"could not record upstream state drift");
+        }
         return Err(AppError::Database(error));
     }
     if !enabled {
@@ -303,12 +344,54 @@ pub async fn reset_traffic(
         .bind(id.to_string())
         .execute(&mut *transaction)
         .await?;
-    state.xray.reset_traffic(&identity).await?;
+    let current = state.xray.traffic_by_protocol(&identity).await?;
+    if current.is_empty() {
+        return Err(AppError::Upstream(
+            "no configured protocol counters were available for reset".into(),
+        ));
+    }
+    let mut first_error = None;
+    for counters in current {
+        match state.xray.reset_protocol_traffic(&identity, counters.protocol).await {
+            Ok(()) => {
+                // A zero initialized baseline accounts only for traffic after
+                // this successful reset. It is committed even if another
+                // protocol fails, preventing its old usage from being counted
+                // a second time on the next poll.
+                sqlx::query(
+                    "INSERT INTO protocol_traffic_state(user_id,protocol,xray_up,xray_down,initialized) VALUES($1,$2,0,0,true) ON CONFLICT(user_id,protocol) DO UPDATE SET xray_up=0,xray_down=0,initialized=true",
+                )
+                .bind(id)
+                .bind(counters.protocol.as_str())
+                .execute(&mut *transaction)
+                .await?;
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        transaction.commit().await?;
+        write_audit(
+            &state.pool,
+            actor.user.id,
+            "user.traffic_reset_partial",
+            Some(id),
+            json!({"usage_reset":false}),
+        )
+        .await?;
+        return Err(error);
+    }
     sqlx::query("UPDATE users SET used_bytes=0 WHERE id=$1")
         .bind(id)
         .execute(&mut *transaction)
         .await?;
     sqlx::query("UPDATE traffic_state SET xray_up=0,xray_down=0,accounted_up=0,accounted_down=0,initialized=false,last_sync_at=now() WHERE user_id=$1")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("UPDATE protocol_traffic_state SET xray_up=0,xray_down=0,initialized=false WHERE user_id=$1")
         .bind(id)
         .execute(&mut *transaction)
         .await?;

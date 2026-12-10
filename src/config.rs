@@ -1,5 +1,5 @@
 use crate::{AppError, AppResult};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::{
     env,
     net::{IpAddr, SocketAddr},
@@ -22,10 +22,14 @@ pub struct AppConfig {
     pub xray_username: SecretString,
     pub xray_password: SecretString,
     pub xray_inbound_id: i64,
+    pub xray_vmess_inbound_id: Option<i64>,
+    pub xray_trojan_inbound_id: Option<i64>,
     pub xray_web_base_path: String,
     pub direct_host: String,
     pub tunnel_upstream_host: String,
     pub default_ws_path: String,
+    pub vmess_ws_path: String,
+    pub trojan_ws_path: String,
     pub subscription_ttl_seconds: u64,
     pub telegram_bot_token: Option<SecretString>,
     pub telegram_webhook_secret: SecretString,
@@ -33,6 +37,11 @@ pub struct AppConfig {
     pub tunnel_ingest_secret: SecretString,
     pub checkpoint_trigger_path: PathBuf,
     pub checkpoint_trigger_enabled: bool,
+    pub masterdnsvpn_enabled: bool,
+    pub masterdnsvpn_domain: String,
+    pub masterdnsvpn_public_ip: Option<IpAddr>,
+    pub masterdnsvpn_agent_url: Option<String>,
+    pub masterdnsvpn_agent_secret: Option<SecretString>,
     pub ai_enabled: bool,
     pub ai_models: Vec<String>,
     pub ai_timeout: Duration,
@@ -54,8 +63,67 @@ impl AppConfig {
         if xray_inbound_id <= 0 {
             return Err(AppError::Internal("XRAY_INBOUND_ID must be positive".into()));
         }
+        let xray_vmess_inbound_id = optional_inbound_id("XRAY_VMESS_INBOUND_ID")?;
+        let xray_trojan_inbound_id = optional_inbound_id("XRAY_TROJAN_INBOUND_ID")?;
+        let mut inbound_ids = vec![xray_inbound_id];
+        inbound_ids.extend(xray_vmess_inbound_id);
+        inbound_ids.extend(xray_trojan_inbound_id);
+        let mut unique_ids = inbound_ids.clone();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        if unique_ids.len() != inbound_ids.len() {
+            return Err(AppError::Internal(
+                "each protocol must use a distinct 3x-ui inbound ID".into(),
+            ));
+        }
+        let default_ws_path = path("DEFAULT_WS_PATH", "/ws")?;
+        let vmess_ws_path = path("VMESS_WS_PATH", "/vmess")?;
+        let trojan_ws_path = path("TROJAN_WS_PATH", "/trojan")?;
+        if default_ws_path == vmess_ws_path || default_ws_path == trojan_ws_path || vmess_ws_path == trojan_ws_path {
+            return Err(AppError::Internal(
+                "each protocol must use a distinct WebSocket path".into(),
+            ));
+        }
+        let environment = optional("APP_ENV").unwrap_or_else(|| "development".into());
+        let masterdnsvpn_enabled = boolean("MASTERDNSVPN_ENABLED", false)?;
+        let masterdnsvpn_domain = hostname("MASTERDNSVPN_DOMAIN", "d.mezd.ir")?;
+        let masterdnsvpn_public_ip = optional("MASTERDNSVPN_PUBLIC_IP")
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| AppError::Internal("MASTERDNSVPN_PUBLIC_IP must be an IPv4 or IPv6 address".into()))
+            })
+            .transpose()?;
+        if let Some(ip) = masterdnsvpn_public_ip {
+            validate_masterdnsvpn_public_ip(ip, environment == "production")?;
+        }
+        let masterdnsvpn_agent_url = optional("MASTERDNSVPN_AGENT_URL")
+            .map(|value| {
+                let value = parse_base_url("MASTERDNSVPN_AGENT_URL", &value)?;
+                validate_masterdnsvpn_agent_url(&value)?;
+                Ok::<String, AppError>(value)
+            })
+            .transpose()?;
+        let masterdnsvpn_agent_secret = optional("MASTERDNSVPN_AGENT_SECRET").map(SecretString::from);
+        if masterdnsvpn_enabled
+            && (masterdnsvpn_public_ip.is_none()
+                || masterdnsvpn_agent_url.is_none()
+                || masterdnsvpn_agent_secret.is_none())
+        {
+            return Err(AppError::Internal(
+                "MASTERDNSVPN_PUBLIC_IP, MASTERDNSVPN_AGENT_URL and MASTERDNSVPN_AGENT_SECRET are required when MASTERDNSVPN_ENABLED=true".into(),
+            ));
+        }
+        if masterdnsvpn_agent_secret
+            .as_ref()
+            .is_some_and(|secret| secret.expose_secret().len() < 32)
+        {
+            return Err(AppError::Internal(
+                "MASTERDNSVPN_AGENT_SECRET must contain at least 32 characters".into(),
+            ));
+        }
         Ok(Self {
-            environment: optional("APP_ENV").unwrap_or_else(|| "development".into()),
+            environment,
             bind: optional("APP_BIND")
                 .unwrap_or_else(|| "127.0.0.1:8080".into())
                 .parse()
@@ -71,10 +139,14 @@ impl AppConfig {
             xray_username: SecretString::from(required("XRAY_USERNAME")?),
             xray_password: SecretString::from(required("XRAY_PASSWORD")?),
             xray_inbound_id,
+            xray_vmess_inbound_id,
+            xray_trojan_inbound_id,
             xray_web_base_path: path("XRAY_WEB_BASE_PATH", "/")?,
             direct_host: hostname("DIRECT_HOST", "go.mezd.ir")?,
             tunnel_upstream_host: hostname("TUNNEL_UPSTREAM_HOST", "t.go.mezd.ir")?,
-            default_ws_path: path("DEFAULT_WS_PATH", "/ws")?,
+            default_ws_path,
+            vmess_ws_path,
+            trojan_ws_path,
             subscription_ttl_seconds: number("SUBSCRIPTION_TTL_SECONDS", 3600)?,
             telegram_bot_token: optional("TELEGRAM_BOT_TOKEN")
                 .filter(|v| !v.is_empty())
@@ -84,6 +156,11 @@ impl AppConfig {
             tunnel_ingest_secret: SecretString::from(required("TUNNEL_INGEST_SECRET")?),
             checkpoint_trigger_path: path_buf("CHECKPOINT_TRIGGER_PATH", "/workspaces/.save-now"),
             checkpoint_trigger_enabled: boolean("CHECKPOINT_TRIGGER_ENABLED", false)?,
+            masterdnsvpn_enabled,
+            masterdnsvpn_domain,
+            masterdnsvpn_public_ip,
+            masterdnsvpn_agent_url,
+            masterdnsvpn_agent_secret,
             ai_enabled: boolean("AI_ASSISTANT_ENABLED", false)?,
             ai_models: models,
             ai_timeout: Duration::from_secs(number("AI_TIMEOUT_SECONDS", 90)?),
@@ -93,6 +170,16 @@ impl AppConfig {
     pub fn worker_interval() -> Duration {
         Duration::from_secs(number("TRAFFIC_POLL_SECONDS", 60).unwrap_or(60).max(15))
     }
+}
+
+fn optional_inbound_id(key: &str) -> AppResult<Option<i64>> {
+    let value = number(key, 0)?;
+    if value < 0 {
+        return Err(AppError::Internal(format!(
+            "{key} must be zero or a positive inbound ID"
+        )));
+    }
+    Ok((value > 0).then_some(value))
 }
 
 fn required(key: &str) -> AppResult<String> {
@@ -135,6 +222,49 @@ fn number<T: std::str::FromStr>(key: &str, default: T) -> AppResult<T> {
 }
 fn required_url(key: &str) -> AppResult<String> {
     parse_base_url(key, &required(key)?)
+}
+
+fn validate_masterdnsvpn_public_ip(ip: IpAddr, production: bool) -> AppResult<()> {
+    let invalid = ip.is_unspecified()
+        || ip.is_multicast()
+        || (production
+            && match ip {
+                IpAddr::V4(ip) => {
+                    ip.is_loopback()
+                        || ip.is_private()
+                        || ip.is_link_local()
+                        || ip.is_broadcast()
+                        || ip.is_documentation()
+                }
+                IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+            });
+    if invalid {
+        Err(AppError::Internal(
+            "MASTERDNSVPN_PUBLIC_IP must be a usable public unicast address in production".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_masterdnsvpn_agent_url(value: &str) -> AppResult<()> {
+    let parsed = url::Url::parse(value).map_err(|_| AppError::Internal("invalid MasterDnsVPN agent URL".into()))?;
+    if parsed.scheme() == "https" {
+        return Ok(());
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let internal_name = matches!(host, "localhost" | "host.docker.internal");
+    let internal_ip = host.parse::<IpAddr>().ok().is_some_and(|ip| match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local(),
+    });
+    if internal_name || internal_ip {
+        Ok(())
+    } else {
+        Err(AppError::Internal(
+            "MASTERDNSVPN_AGENT_URL must use HTTPS or a loopback/private host because profiles contain keys".into(),
+        ))
+    }
 }
 
 fn parse_base_url(key: &str, value: &str) -> AppResult<String> {
@@ -219,6 +349,25 @@ mod tests {
         ] {
             assert!(parse_base_url("APP_PUBLIC_URL", invalid).is_err(), "accepted {invalid}");
         }
+    }
+
+    #[test]
+    fn masterdnsvpn_agent_rejects_public_plaintext_transport() {
+        assert!(validate_masterdnsvpn_agent_url("http://127.0.0.1:9090").is_ok());
+        assert!(validate_masterdnsvpn_agent_url("http://172.31.0.1:9090").is_ok());
+        assert!(validate_masterdnsvpn_agent_url("http://host.docker.internal:9090").is_ok());
+        assert!(validate_masterdnsvpn_agent_url("https://agent.example.com:9090").is_ok());
+        assert!(validate_masterdnsvpn_agent_url("http://203.0.113.10:9090").is_err());
+    }
+
+    #[test]
+    fn masterdnsvpn_public_addresses_are_validated_for_production() {
+        assert!(validate_masterdnsvpn_public_ip("203.0.113.10".parse().unwrap(), false).is_ok());
+        assert!(validate_masterdnsvpn_public_ip("10.0.0.8".parse().unwrap(), false).is_ok());
+        assert!(validate_masterdnsvpn_public_ip("10.0.0.8".parse().unwrap(), true).is_err());
+        assert!(validate_masterdnsvpn_public_ip("2001:4860:4860::8888".parse().unwrap(), true).is_ok());
+        assert!(validate_masterdnsvpn_public_ip("0.0.0.0".parse().unwrap(), false).is_err());
+        assert!(validate_masterdnsvpn_public_ip("ff02::1".parse().unwrap(), false).is_err());
     }
 
     #[test]

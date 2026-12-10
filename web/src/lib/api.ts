@@ -8,6 +8,7 @@ import type {
   DomainUsage,
   Incident,
   Language,
+  SessionInfo,
   Tunnel,
   Usage,
   User,
@@ -20,12 +21,16 @@ let csrfToken = '';
 export class ApiError extends Error {
   status: number;
   payload: unknown;
+  code?: string;
+  retryAfterSeconds?: number;
 
-  constructor(message: string, status: number, payload: unknown = null) {
+  constructor(message: string, status: number, payload: unknown = null, code?: string, retryAfterSeconds?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.payload = payload;
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 
   get unavailable() {
@@ -39,6 +44,32 @@ interface RequestOptions extends Omit<RequestInit, 'body'> {
 
 export function setCsrfToken(token: string) {
   csrfToken = token || '';
+}
+
+function retryAfterSeconds(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, Math.ceil((date - Date.now()) / 1000)) : undefined;
+}
+
+function errorDetails(payload: unknown): { message?: string; code?: string } {
+  if (!payload || typeof payload !== 'object') return {};
+  const data = payload as {
+    message?: unknown;
+    code?: unknown;
+    error?: unknown;
+    detail?: unknown;
+  };
+  const nested = data.error && typeof data.error === 'object'
+    ? data.error as { message?: unknown; code?: unknown }
+    : null;
+  const message = [data.message, nested?.message, typeof data.error === 'string' ? data.error : undefined, data.detail]
+    .find((value): value is string => typeof value === 'string' && value.length > 0);
+  const code = [nested?.code, data.code]
+    .find((value): value is string => typeof value === 'string' && value.length > 0);
+  return { message, code };
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -60,7 +91,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
   } catch {
-    throw new ApiError('Network request failed. Check your connection and try again.', 0);
+    throw new ApiError('Network request failed. Check your connection and try again.', 0, null, 'network_error');
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -71,15 +102,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       : await response.text().catch(() => '');
 
   if (!response.ok) {
-    const data = payload as { message?: string; error?: string | { message?: string }; detail?: string } | null;
-    const apiMessage = data && typeof data === 'object'
-      ? data.message || (typeof data.error === 'object' ? data.error?.message : data.error) || data.detail
-      : undefined;
-    const message = apiMessage || `Request failed (${response.status})`;
+    const details = errorDetails(payload);
+    const message = details.message || `Request failed (${response.status})`;
     if (response.status === 401 && path !== '/auth/login' && path !== '/auth/me') {
       window.dispatchEvent(new Event('mezd:unauthorized'));
     }
-    throw new ApiError(message, response.status, payload);
+    throw new ApiError(
+      message,
+      response.status,
+      payload,
+      details.code || (response.status === 401 ? 'unauthorized' : undefined),
+      retryAfterSeconds(response.headers.get('retry-after')),
+    );
   }
   return payload as T;
 }
@@ -87,23 +121,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 export const api = {
   auth: {
     me: () => request<AuthResponse>('/auth/me'),
-    login: async (username: string, password: string) => {
-      const result = await request<AuthResponse>('/auth/login', {
-        method: 'POST',
-        body: { username, password },
-      });
-      setCsrfToken(result.csrf_token);
-      return result;
-    },
-    logout: async () => {
-      try {
-        await request<void>('/auth/logout', { method: 'POST' });
-        setCsrfToken('');
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) setCsrfToken('');
-        else throw error;
-      }
-    },
+    login: (username: string, password: string) => request<AuthResponse>('/auth/login', {
+      method: 'POST',
+      body: { username, password },
+    }),
+    logout: () => request<void>('/auth/logout', { method: 'POST' }),
     password: (current_password: string, new_password: string) => request<void>('/auth/password', {
       method: 'POST', body: { current_password, new_password },
     }),
@@ -116,6 +138,12 @@ export const api = {
       return result.domains || [];
     },
     language: (language: Language) => request<void>('/me/language', { method: 'POST', body: { language } }),
+    sessions: async () => {
+      const result = await request<{ sessions: SessionInfo[] }>('/me/sessions');
+      return result.sessions || [];
+    },
+    revokeSession: (id: string) => request<void>(`/me/sessions/${id}`, { method: 'DELETE' }),
+    revokeOtherSessions: () => request<void>('/me/sessions/revoke-others', { method: 'POST' }),
     telegramInfo: () => request<{ available: boolean; bot_username: string; deep_link: string | null }>('/me/telegram/info'),
     linkTelegram: (telegram_id: number) => request<void>('/me/telegram/link', {
       method: 'POST', body: { telegram_id },

@@ -18,13 +18,83 @@ pub struct XrayTraffic {
     pub down: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocol {
+    Vless,
+    Vmess,
+    Trojan,
+    MasterDnsVpn,
+}
+
+impl ProxyProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vless => "vless",
+            Self::Vmess => "vmess",
+            Self::Trojan => "trojan",
+            Self::MasterDnsVpn => "masterdnsvpn",
+        }
+    }
+}
+
+impl std::str::FromStr for ProxyProtocol {
+    type Err = AppError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "vless" => Ok(Self::Vless),
+            "vmess" => Ok(Self::Vmess),
+            "trojan" => Ok(Self::Trojan),
+            "masterdnsvpn" => Ok(Self::MasterDnsVpn),
+            _ => Err(AppError::Internal("invalid stored proxy protocol".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ProtocolTraffic {
+    pub protocol: ProxyProtocol,
+    pub up: i64,
+    pub down: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProtocolInbound {
+    protocol: ProxyProtocol,
+    id: i64,
+}
+
 #[async_trait]
 pub trait XrayService: Send + Sync {
     async fn sync_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()>;
+    /// Startup reconciliation provisions newly configured protocols without
+    /// tearing down an already working service when an optional upstream fails.
+    async fn reconcile_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
+        self.sync_user(user, identity).await
+    }
     async fn set_enabled(&self, user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<()>;
     async fn delete_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()>;
     async fn traffic(&self, identity: &ServiceIdentity) -> AppResult<XrayTraffic>;
+    async fn traffic_by_protocol(&self, identity: &ServiceIdentity) -> AppResult<Vec<ProtocolTraffic>> {
+        let traffic = self.traffic(identity).await?;
+        Ok(vec![ProtocolTraffic {
+            protocol: ProxyProtocol::Vless,
+            up: traffic.up,
+            down: traffic.down,
+        }])
+    }
     async fn reset_traffic(&self, identity: &ServiceIdentity) -> AppResult<()>;
+    /// Reset exactly one counter family so callers can persist a baseline for
+    /// every successful protocol even when a later upstream reset fails.
+    async fn reset_protocol_traffic(&self, identity: &ServiceIdentity, protocol: ProxyProtocol) -> AppResult<()> {
+        if protocol == ProxyProtocol::Vless {
+            self.reset_traffic(identity).await
+        } else {
+            Err(AppError::BadRequest(
+                "this upstream does not support independent protocol resets".into(),
+            ))
+        }
+    }
 }
 
 pub struct ThreeXuiClient {
@@ -32,7 +102,7 @@ pub struct ThreeXuiClient {
     base_url: String,
     username: secrecy::SecretString,
     password: secrecy::SecretString,
-    inbound_id: i64,
+    inbounds: Vec<ProtocolInbound>,
     session_cookie: Arc<RwLock<Option<String>>>,
 }
 
@@ -48,7 +118,23 @@ impl ThreeXuiClient {
             },
             username: config.xray_username.clone(),
             password: config.xray_password.clone(),
-            inbound_id: config.xray_inbound_id,
+            inbounds: [
+                Some(ProtocolInbound {
+                    protocol: ProxyProtocol::Vless,
+                    id: config.xray_inbound_id,
+                }),
+                config.xray_vmess_inbound_id.map(|id| ProtocolInbound {
+                    protocol: ProxyProtocol::Vmess,
+                    id,
+                }),
+                config.xray_trojan_inbound_id.map(|id| ProtocolInbound {
+                    protocol: ProxyProtocol::Trojan,
+                    id,
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             session_cookie: Arc::new(RwLock::new(None)),
         }
     }
@@ -129,7 +215,7 @@ impl ThreeXuiClient {
                     .get("msg")
                     .and_then(Value::as_str)
                     .unwrap_or("3x-ui rejected the operation");
-                return Err(AppError::Upstream(message.to_owned()));
+                return Err(AppError::UpstreamPrivate(message.to_owned()));
             }
             return Ok(value);
         }
@@ -139,26 +225,66 @@ impl ThreeXuiClient {
         )))
     }
 
-    fn client_settings(user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<Value> {
+    fn client_settings(
+        protocol: ProxyProtocol,
+        user: &UserRecord,
+        identity: &ServiceIdentity,
+        enabled: bool,
+    ) -> AppResult<Value> {
         let expiry_time = user.expires_at.timestamp_millis();
         let sub_id = &token_hash(&identity.subscription_token)[..24];
+        let mut settings = json!({
+            "email": protocol_client_email(protocol, identity),
+            "limitIp": 0,
+            "totalGB": user.quota_bytes,
+            "expiryTime": expiry_time,
+            "enable": enabled,
+            "tgId": user.telegram_id.map_or_else(String::new, |id| id.to_string()),
+            "subId": sub_id,
+            "reset": 0
+        });
+        match protocol {
+            ProxyProtocol::Vless => {
+                settings["id"] = json!(identity.vless_uuid.to_string());
+                settings["flow"] = json!("");
+            }
+            ProxyProtocol::Vmess => {
+                settings["id"] = json!(identity.vless_uuid.to_string());
+                settings["alterId"] = json!(0);
+                settings["security"] = json!("auto");
+            }
+            ProxyProtocol::Trojan => {
+                settings["password"] = json!(identity.vless_uuid.to_string());
+            }
+            ProxyProtocol::MasterDnsVpn => {
+                return Err(AppError::Internal("MasterDnsVPN is not an Xray inbound".into()));
+            }
+        }
+        Ok(settings)
+    }
+
+    fn client_payload(
+        &self,
+        inbound: ProtocolInbound,
+        user: &UserRecord,
+        identity: &ServiceIdentity,
+        enabled: bool,
+    ) -> AppResult<Value> {
         Ok(json!({
-            "id": identity.vless_uuid.to_string(), "flow": "", "email": client_email(identity),
-            "limitIp": 0, "totalGB": user.quota_bytes, "expiryTime": expiry_time,
-            "enable": enabled, "tgId": user.telegram_id.map_or_else(String::new, |id| id.to_string()),
-            "subId": sub_id, "reset": 0
+            "id": inbound.id,
+            "settings": serde_json::to_string(&json!({"clients":[Self::client_settings(inbound.protocol,user,identity,enabled)?]}))
+                .map_err(|error| AppError::Internal(error.to_string()))?
         }))
     }
 
-    fn client_payload(&self, user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<Value> {
-        Ok(
-            json!({"id": self.inbound_id, "settings": serde_json::to_string(&json!({"clients":[Self::client_settings(user,identity,enabled)?]}))
-            .map_err(|error| AppError::Internal(error.to_string()))?}),
-        )
-    }
-
-    async fn update(&self, user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<()> {
-        let payload = self.client_payload(user, identity, enabled)?;
+    async fn update(
+        &self,
+        inbound: ProtocolInbound,
+        user: &UserRecord,
+        identity: &ServiceIdentity,
+        enabled: bool,
+    ) -> AppResult<()> {
+        let payload = self.client_payload(inbound, user, identity, enabled)?;
         self.send(
             reqwest::Method::POST,
             &format!("/panel/api/inbounds/updateClient/{}", identity.vless_uuid),
@@ -167,72 +293,57 @@ impl ThreeXuiClient {
         .await?;
         Ok(())
     }
-}
 
-#[async_trait]
-impl XrayService for ThreeXuiClient {
-    async fn sync_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
-        let payload = self.client_payload(user, identity, user.enabled)?;
+    async fn sync_inbound(
+        &self,
+        inbound: ProtocolInbound,
+        user: &UserRecord,
+        identity: &ServiceIdentity,
+        enabled: bool,
+    ) -> AppResult<()> {
+        let payload = self.client_payload(inbound, user, identity, enabled)?;
         match self
             .send(reqwest::Method::POST, "/panel/api/inbounds/addClient", Some(payload))
             .await
         {
             Ok(_) => Ok(()),
-            Err(AppError::Upstream(message))
+            Err(AppError::Upstream(message) | AppError::UpstreamPrivate(message))
                 if message.to_ascii_lowercase().contains("exist")
                     || message.to_ascii_lowercase().contains("duplicate")
                     || message.to_ascii_lowercase().contains("already in use") =>
             {
-                self.update(user, identity, user.enabled).await
+                self.update(inbound, user, identity, enabled).await
             }
             Err(error) => Err(error),
         }
     }
 
-    async fn set_enabled(&self, user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<()> {
-        self.update(user, identity, enabled).await
-    }
-
-    async fn delete_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
-        let result = self
-            .send(
-                reqwest::Method::POST,
-                &format!(
-                    "/panel/api/inbounds/{}/delClient/{}",
-                    self.inbound_id, identity.vless_uuid
-                ),
-                Some(json!({})),
-            )
-            .await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(AppError::Upstream(message))
-                if {
-                    let message = message.to_ascii_lowercase();
-                    ["last", "at least", "minimum", "one client", "no client remained"]
-                        .iter()
-                        .any(|needle| message.contains(needle))
-                } =>
-            {
-                // Some 3x-ui versions reject deleting the sole client. A disabled
-                // tombstone is safe after the local panel record is removed.
-                self.set_enabled(user, identity, false).await
+    async fn disable_all(&self, user: &UserRecord, identity: &ServiceIdentity) {
+        for inbound in &self.inbounds {
+            if let Err(error) = self.update(*inbound, user, identity, false).await {
+                tracing::error!(%error, protocol=inbound.protocol.as_str(), "could not disable protocol after failed upstream mutation");
             }
-            Err(error) => Err(error),
         }
     }
 
-    async fn traffic(&self, identity: &ServiceIdentity) -> AppResult<XrayTraffic> {
+    async fn fetch_protocol_traffic(
+        &self,
+        inbound: ProtocolInbound,
+        identity: &ServiceIdentity,
+    ) -> AppResult<ProtocolTraffic> {
         let value = self
             .send(
                 reqwest::Method::GET,
-                &format!("/panel/api/inbounds/getClientTraffics/{}", client_email(identity)),
+                &format!(
+                    "/panel/api/inbounds/getClientTraffics/{}",
+                    protocol_client_email(inbound.protocol, identity)
+                ),
                 None,
             )
             .await?;
         let object = value
             .get("obj")
-            .filter(|v| !v.is_null())
+            .filter(|value| !value.is_null())
             .ok_or_else(|| AppError::Upstream("3x-ui returned no client traffic object".into()))?;
         #[derive(Deserialize)]
         struct Traffic {
@@ -246,19 +357,115 @@ impl XrayService for ThreeXuiClient {
                 "3x-ui returned a negative traffic counter; the previous baseline was preserved".into(),
             ));
         }
-        Ok(XrayTraffic {
+        Ok(ProtocolTraffic {
+            protocol: inbound.protocol,
             up: traffic.up,
             down: traffic.down,
         })
     }
+}
+
+#[async_trait]
+impl XrayService for ThreeXuiClient {
+    async fn sync_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
+        for inbound in &self.inbounds {
+            if let Err(error) = self.sync_inbound(*inbound, user, identity, user.enabled).await {
+                self.disable_all(user, identity).await;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
+        let mut first_error = None;
+        for inbound in &self.inbounds {
+            if let Err(error) = self.sync_inbound(*inbound, user, identity, user.enabled).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn set_enabled(&self, user: &UserRecord, identity: &ServiceIdentity, enabled: bool) -> AppResult<()> {
+        for inbound in &self.inbounds {
+            if let Err(error) = self.update(*inbound, user, identity, enabled).await {
+                self.disable_all(user, identity).await;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_user(&self, user: &UserRecord, identity: &ServiceIdentity) -> AppResult<()> {
+        for inbound in &self.inbounds {
+            let result = self
+                .send(
+                    reqwest::Method::POST,
+                    &format!("/panel/api/inbounds/{}/delClient/{}", inbound.id, identity.vless_uuid),
+                    Some(json!({})),
+                )
+                .await;
+            match result {
+                Ok(_) => {}
+                Err(AppError::Upstream(message) | AppError::UpstreamPrivate(message))
+                    if {
+                        let message = message.to_ascii_lowercase();
+                        ["last", "at least", "minimum", "one client", "no client remained"]
+                            .iter()
+                            .any(|needle| message.contains(needle))
+                    } =>
+                {
+                    // Some 3x-ui versions reject deleting the sole client. Keep a
+                    // disabled tombstone for this protocol, never an enabled orphan.
+                    self.update(*inbound, user, identity, false).await?;
+                }
+                Err(error) => {
+                    self.disable_all(user, identity).await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn traffic(&self, identity: &ServiceIdentity) -> AppResult<XrayTraffic> {
+        let mut total = XrayTraffic::default();
+        for current in self.traffic_by_protocol(identity).await? {
+            total.up = total.up.saturating_add(current.up);
+            total.down = total.down.saturating_add(current.down);
+        }
+        Ok(total)
+    }
+
+    async fn traffic_by_protocol(&self, identity: &ServiceIdentity) -> AppResult<Vec<ProtocolTraffic>> {
+        let mut traffic = Vec::with_capacity(self.inbounds.len());
+        for inbound in &self.inbounds {
+            traffic.push(self.fetch_protocol_traffic(*inbound, identity).await?);
+        }
+        Ok(traffic)
+    }
 
     async fn reset_traffic(&self, identity: &ServiceIdentity) -> AppResult<()> {
+        for inbound in &self.inbounds {
+            self.reset_protocol_traffic(identity, inbound.protocol).await?;
+        }
+        Ok(())
+    }
+
+    async fn reset_protocol_traffic(&self, identity: &ServiceIdentity, protocol: ProxyProtocol) -> AppResult<()> {
+        let inbound = self
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.protocol == protocol)
+            .copied()
+            .ok_or_else(|| AppError::BadRequest("the requested protocol is not configured".into()))?;
         self.send(
             reqwest::Method::POST,
             &format!(
                 "/panel/api/inbounds/{}/resetClientTraffic/{}",
-                self.inbound_id,
-                client_email(identity)
+                inbound.id,
+                protocol_client_email(protocol, identity)
             ),
             Some(json!({})),
         )
@@ -268,13 +475,23 @@ impl XrayService for ThreeXuiClient {
 }
 
 pub fn client_email(identity: &ServiceIdentity) -> String {
-    format!("u_{}", identity.vless_uuid.simple())
+    protocol_client_email(ProxyProtocol::Vless, identity)
+}
+
+pub fn protocol_client_email(protocol: ProxyProtocol, identity: &ServiceIdentity) -> String {
+    let prefix = match protocol {
+        ProxyProtocol::Vless => "u",
+        ProxyProtocol::Vmess => "vm",
+        ProxyProtocol::Trojan => "tr",
+        ProxyProtocol::MasterDnsVpn => "md",
+    };
+    format!("{prefix}_{}", identity.vless_uuid.simple())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::random_token;
+    use crate::security::{random_masterdnsvpn_key, random_token};
     use chrono::{Duration, Utc};
     use uuid::Uuid;
 
@@ -284,6 +501,8 @@ mod tests {
             vless_uuid: Uuid::new_v4(),
             subscription_token: random_token(32),
             ws_path: "/ws".into(),
+            masterdnsvpn_key: random_masterdnsvpn_key(),
+            masterdnsvpn_port: 20000,
             created_at: Utc::now(),
             revoked_at: None,
         }
@@ -297,7 +516,10 @@ mod tests {
             base_url,
             username: secrecy::SecretString::from("test"),
             password: secrecy::SecretString::from("test-password"),
-            inbound_id: 1,
+            inbounds: vec![ProtocolInbound {
+                protocol: ProxyProtocol::Vless,
+                id: 1,
+            }],
             session_cookie: Arc::new(RwLock::new(Some("session=test".into()))),
         }
     }
@@ -326,7 +548,7 @@ mod tests {
     fn payload_contains_uuid_and_millisecond_expiry() {
         let identity = identity();
         let user = user();
-        let value = ThreeXuiClient::client_settings(&user, &identity, true).unwrap();
+        let value = ThreeXuiClient::client_settings(ProxyProtocol::Vless, &user, &identity, true).unwrap();
         assert_eq!(value["id"], identity.vless_uuid.to_string());
         assert_eq!(value["totalGB"], 1000);
         assert!(value["expiryTime"].as_i64().unwrap() > 1_000_000_000_000);
@@ -369,6 +591,68 @@ mod tests {
         let client = test_client(server.uri());
         let error = client.traffic(&identity).await.unwrap_err();
         assert!(error.to_string().contains("negative traffic counter"));
+    }
+
+    #[test]
+    fn vmess_and_trojan_payloads_use_protocol_specific_credentials_and_emails() {
+        let identity = identity();
+        let user = user();
+        let vmess = ThreeXuiClient::client_settings(ProxyProtocol::Vmess, &user, &identity, true).unwrap();
+        assert_eq!(vmess["id"], identity.vless_uuid.to_string());
+        assert_eq!(vmess["alterId"], 0);
+        assert_eq!(vmess["email"], protocol_client_email(ProxyProtocol::Vmess, &identity));
+        let trojan = ThreeXuiClient::client_settings(ProxyProtocol::Trojan, &user, &identity, true).unwrap();
+        assert_eq!(trojan["password"], identity.vless_uuid.to_string());
+        assert!(trojan.get("id").is_none());
+        assert_ne!(vmess["email"], trojan["email"]);
+    }
+
+    #[tokio::test]
+    async fn protocol_counters_are_fetched_independently() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let identity = identity();
+        for (protocol, up, down) in [
+            (ProxyProtocol::Vless, 10, 20),
+            (ProxyProtocol::Vmess, 30, 40),
+            (ProxyProtocol::Trojan, 50, 60),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/panel/api/inbounds/getClientTraffics/{}",
+                    protocol_client_email(protocol, &identity)
+                )))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"success":true,"obj":{"up":up,"down":down}})),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        let mut client = test_client(server.uri());
+        client.inbounds = vec![
+            ProtocolInbound {
+                protocol: ProxyProtocol::Vless,
+                id: 1,
+            },
+            ProtocolInbound {
+                protocol: ProxyProtocol::Vmess,
+                id: 2,
+            },
+            ProtocolInbound {
+                protocol: ProxyProtocol::Trojan,
+                id: 3,
+            },
+        ];
+        let traffic = client.traffic_by_protocol(&identity).await.unwrap();
+        assert_eq!(traffic.len(), 3);
+        assert_eq!(traffic[1].up, 30);
+        assert_eq!(traffic[2].down, 60);
+        let aggregate = client.traffic(&identity).await.unwrap();
+        assert_eq!((aggregate.up, aggregate.down), (90, 120));
     }
 
     #[tokio::test]

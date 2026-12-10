@@ -3,10 +3,13 @@ import type { ReactNode } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import AppShell from './components/AppShell';
 import { Brand } from './components/Icon';
-import { LoadingBlock, Spinner } from './components/ui';
+import { RouteErrorBoundary } from './components/ErrorBoundary';
+import { Button, Card, EmptyState, LoadingBlock, Spinner } from './components/ui';
 import { useAuth } from './context/AuthContext';
+import { useLanguage } from './context/LanguageContext';
 import LoginPage from './pages/LoginPage';
 import { hasServiceIdentity } from './lib/access';
+import { errorMessage } from './lib/format';
 
 const OverviewPage = lazy(() => import('./pages/OverviewPage'));
 const ConfigsPage = lazy(() => import('./pages/ConfigsPage'));
@@ -20,21 +23,30 @@ const AuditPage = lazy(() => import('./pages/admin/AuditPage'));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
 
 function Protected({ children, admin = false, service = false }: { children: ReactNode; admin?: boolean; service?: boolean }) {
-  const { user, loading } = useAuth();
+  const { user, loading, sessionExpired } = useAuth();
+  const { t } = useLanguage();
   const location = useLocation();
-  if (loading) return <div className="app-loading"><Brand/><Spinner size={25}/></div>;
-  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname }}/>;
+  if (loading) return <div className="app-loading"><Brand/><Spinner size={25} label={t('common.loading')}/></div>;
+  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname, message: sessionExpired ? t('auth.sessionExpired') : undefined }}/>;
   if (admin && user.role !== 'admin') return <Navigate to="/" replace/>;
   if (service && !hasServiceIdentity(user)) return <Navigate to="/" replace/>;
   return children;
 }
 
 function PageSuspense({ children }: { children: ReactNode }) {
-  return <Suspense fallback={<LoadingBlock rows={5}/>}>{children}</Suspense>;
+  return <RouteErrorBoundary><Suspense fallback={<LoadingBlock rows={5}/>}>{children}</Suspense></RouteErrorBoundary>;
 }
 
 export default function App() {
+  const { loading, startupError, retryStartup } = useAuth();
+  const { t } = useLanguage();
   const wrap = (page: ReactNode, admin = false, service = false) => <Protected admin={admin} service={service}><PageSuspense>{page}</PageSuspense></Protected>;
+
+  if (loading) return <div className="app-loading"><Brand/><Spinner size={25} label={t('common.loading')}/></div>;
+  if (startupError) {
+    return <main className="app-loading"><Card><EmptyState icon="alert" title={t('errors.startupTitle')} text={errorMessage(startupError, t)} action={<Button icon="refresh" onClick={() => void retryStartup()}>{t('common.retry')}</Button>}/></Card></main>;
+  }
+
   return (
     <Routes>
       <Route path="/login" element={<LoginPage/>}/>

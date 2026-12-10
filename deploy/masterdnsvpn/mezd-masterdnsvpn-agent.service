@@ -1,0 +1,31 @@
+[Unit]
+Description=Mezd isolated MasterDnsVPN resolver agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/mezd/masterdnsvpn/agent.env
+ExecStart=/usr/bin/python3 /opt/mezd/masterdnsvpn/agent.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_KILL CAP_SETUID CAP_SETGID CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# AF_NETLINK is required by nft(8); without it the sandbox cannot create counters.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+StateDirectory=mezd/masterdnsvpn
+StateDirectoryMode=0711
+ReadWritePaths=/var/lib/mezd/masterdnsvpn
+
+[Install]
+WantedBy=multi-user.target

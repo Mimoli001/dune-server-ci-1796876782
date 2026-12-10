@@ -31,19 +31,28 @@ pub async fn chat(
     if message.is_empty() || message.chars().count() > 8000 {
         return Err(AppError::BadRequest("message must contain 1-8000 characters".into()));
     }
+    let rate_key = format!("ai:{}", actor.user.id);
+    state.link_limiter.consume_checked(
+        &rate_key,
+        20,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(300),
+    )?;
+
+    // A new conversation and its first message are one unit of work. The
+    // provider call remains outside the transaction, while no empty conversation
+    // or partially written history can be left by a database failure.
+    let mut transaction = state.pool.begin().await?;
     let conversation_id = match request.conversation_id {
         Some(id) => {
-            let exists = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM ai_conversations WHERE id=$1 AND admin_user_id=$2)",
+            let existing = sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM ai_conversations WHERE id=$1 AND admin_user_id=$2 FOR UPDATE",
             )
             .bind(id)
             .bind(actor.user.id)
-            .fetch_one(&state.pool)
+            .fetch_optional(&mut *transaction)
             .await?;
-            if !exists {
-                return Err(AppError::NotFound);
-            }
-            id
+            existing.ok_or(AppError::NotFound)?
         }
         None => {
             let id = Uuid::new_v4();
@@ -51,7 +60,7 @@ pub async fn chat(
                 .bind(id)
                 .bind(actor.user.id)
                 .bind(&request.language)
-                .execute(&state.pool)
+                .execute(&mut *transaction)
                 .await?;
             id
         }
@@ -60,7 +69,7 @@ pub async fn chat(
         "SELECT role,content FROM ai_messages WHERE conversation_id=$1 AND role='admin' ORDER BY created_at DESC LIMIT 6",
     )
     .bind(conversation_id)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *transaction)
     .await?;
     let history = history
         .into_iter()
@@ -75,16 +84,9 @@ pub async fn chat(
         .bind(Uuid::new_v4())
         .bind(conversation_id)
         .bind(message)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
-    let rate_key = format!("ai:{}", actor.user.id);
-    state.link_limiter.check(&rate_key)?;
-    state.link_limiter.consume(
-        &rate_key,
-        20,
-        std::time::Duration::from_secs(60),
-        std::time::Duration::from_secs(300),
-    );
+    transaction.commit().await?;
     let active_tunnel = crate::tunnel::active(&state.pool).await?;
     let context = json!({
         "direct_host":state.config.direct_host,

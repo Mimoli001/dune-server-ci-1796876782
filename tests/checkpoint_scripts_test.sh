@@ -34,6 +34,15 @@ assert_not_contains() {
     fi
 }
 
+assert_events() {
+    local expected=$1
+    sed -n 's/^EVENT //p' "$MOCK_LOG" > "$MOCK_CASE_DIR/events.log"
+    printf '%s\n' "$expected" > "$MOCK_CASE_DIR/expected-events.log"
+    if ! diff -u "$MOCK_CASE_DIR/expected-events.log" "$MOCK_CASE_DIR/events.log"; then
+        fail "Checkpoint operations occurred in the wrong order or were not executed"
+    fi
+}
+
 MOCK_BIN=$TEST_TMP/mock-bin
 mkdir -p "$MOCK_BIN"
 cat > "$MOCK_BIN/docker" <<'MOCK_DOCKER'
@@ -76,14 +85,36 @@ if [ "${1:-}" = cp ]; then
     destination_path=${2:-}
     case "$source_path" in
         *:/etc/x-ui)
+            printf 'EVENT sqlite-export\n' >> "$MOCK_LOG"
             mkdir -p "$destination_path"
             cp "$MOCK_XUI_DB" "$destination_path/x-ui.db"
+            ;;
+        *)
+            [ "$destination_path" = '3x-ui-container:/etc/x-ui/x-ui.db' ] || exit 90
+            printf 'EVENT sqlite-install\n' >> "$MOCK_LOG"
+            [ "${MOCK_FAIL_SQLITE_CP:-0}" -eq 0 ] || exit 44
+            cp "$source_path" "$MOCK_CASE_DIR/restored-x-ui.db"
             ;;
     esac
     exit 0
 fi
 
-[ "${1:-}" = run ] && exit 0
+if [ "${1:-}" = run ]; then
+    restore_command=${*: -1}
+    case "$restore_command" in
+        *'rm -f -- /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm'*) ;;
+        *) exit 91 ;;
+    esac
+    printf 'EVENT sqlite-journal-remove\n' >> "$MOCK_LOG"
+    [ "${MOCK_FAIL_SQLITE_WAL:-0}" -eq 0 ] || exit 45
+    case "$restore_command" in
+        *'chmod 0600 /etc/x-ui/x-ui.db'*) ;;
+        *) exit 92 ;;
+    esac
+    printf 'EVENT sqlite-mode-0600\n' >> "$MOCK_LOG"
+    [ "${MOCK_FAIL_SQLITE_CHMOD:-0}" -eq 0 ] || exit 46
+    exit 0
+fi
 [ "${1:-}" = compose ] || exit 2
 shift
 while [ "$#" -gt 0 ]; do
@@ -98,6 +129,12 @@ case "$command_name" in
         service=${*: -1}
         printf '%s-container\n' "$service"
         ;;
+    stop)
+        printf 'EVENT writers-stop\n' >> "$MOCK_LOG"
+        ;;
+    start)
+        printf 'EVENT writer-start-%s\n' "${*: -1}" >> "$MOCK_LOG"
+        ;;
     exec)
         all_arguments="$*"
         case "$all_arguments" in
@@ -106,13 +143,41 @@ case "$command_name" in
                 ;;
             *'SHOW server_version'*) printf '16.6\n' ;;
             *'printf %s "$POSTGRES_DB"'*) printf 'mezd' ;;
+            *dropdb*)
+                case "$all_arguments" in
+                    *'dropdb --username="$POSTGRES_USER" --if-exists --force -- "$POSTGRES_DB"'*) ;;
+                    *) exit 93 ;;
+                esac
+                printf 'EVENT dropdb\n' >> "$MOCK_LOG"
+                [ "${MOCK_FAIL_DROPDB:-0}" -eq 0 ] || exit 40
+                ;;
+            *createdb*)
+                case "$all_arguments" in
+                    *'createdb --username="$POSTGRES_USER" --owner="$POSTGRES_USER" -- "$POSTGRES_DB"'*) ;;
+                    *) exit 94 ;;
+                esac
+                printf 'EVENT createdb\n' >> "$MOCK_LOG"
+                [ "${MOCK_FAIL_CREATEDB:-0}" -eq 0 ] || exit 41
+                ;;
             *pg_dump*)
                 if [ "${MOCK_FAIL_PG_DUMP:-0}" -eq 1 ]; then
                     exit 42
                 fi
                 printf 'mock PostgreSQL custom dump\n'
                 ;;
-            *pg_restore*) cat >/dev/null ;;
+            *pg_restore*)
+                case "$all_arguments" in
+                    *'pg_restore --exit-on-error --no-owner --no-privileges --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"'*) ;;
+                    *) exit 95 ;;
+                esac
+                cat >/dev/null
+                printf 'EVENT pg_restore\n' >> "$MOCK_LOG"
+                [ "${MOCK_FAIL_PG_RESTORE:-0}" -eq 0 ] || exit 43
+                ;;
+            *'UPDATE protocol_traffic_state'*)
+                printf 'EVENT masterdnsvpn-counter-reset\n' >> "$MOCK_LOG"
+                [ "${MOCK_FAIL_COUNTER_RESET:-0}" -eq 0 ] || exit 47
+                ;;
             *'INSERT INTO checkpoints'*) ;;
         esac
         ;;
@@ -149,7 +214,19 @@ if [ "${MOCK_REAL_SLEEP:-0}" -eq 1 ]; then
     /bin/sleep 0.05
 fi
 MOCK_SLEEP
-chmod 0755 "$MOCK_BIN/docker" "$MOCK_BIN/gpg" "$MOCK_BIN/sleep"
+
+cat > "$MOCK_BIN/systemctl" <<'MOCK_SYSTEMCTL'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+printf 'systemctl %s\n' "$*" >> "$MOCK_LOG"
+case "${1:-}" in
+    is-active) [ "${MOCK_AGENT_ACTIVE:-0}" -eq 1 ] ;;
+    stop) printf 'EVENT agent-stop\n' >> "$MOCK_LOG" ;;
+    start) printf 'EVENT agent-start\n' >> "$MOCK_LOG" ;;
+    *) exit 2 ;;
+esac
+MOCK_SYSTEMCTL
+chmod 0755 "$MOCK_BIN/docker" "$MOCK_BIN/gpg" "$MOCK_BIN/sleep" "$MOCK_BIN/systemctl"
 
 setup_case() {
     local name=$1
@@ -176,9 +253,14 @@ PY
     export TMPDIR=$MOCK_CASE_DIR/tmp
     export BACKUP_PASSPHRASE_FILE=$MOCK_CASE_DIR/passphrase
     export PATH=$MOCK_BIN:$ORIGINAL_PATH
-    unset MOCK_FAIL_PG_DUMP MOCK_HEALTH_STATUS MOCK_HEALTH_ATTEMPTS MOCK_REAL_SLEEP
+    unset MOCK_FAIL_PG_DUMP MOCK_FAIL_DROPDB MOCK_FAIL_CREATEDB MOCK_FAIL_PG_RESTORE
+    unset MOCK_FAIL_SQLITE_CP MOCK_FAIL_SQLITE_WAL MOCK_FAIL_SQLITE_CHMOD MOCK_FAIL_COUNTER_RESET
+    unset MOCK_HEALTH_STATUS MOCK_HEALTH_ATTEMPTS MOCK_REAL_SLEEP MOCK_AGENT_ACTIVE MOCK_FAIL_AGENT_PREPARE MOCK_FAIL_AGENT_FINISH
     export MOCK_FAIL_PG_DUMP=0
     export MOCK_SCHEMA_VERSION=5
+    export MASTERDNSVPN_RESTORE_ENABLED=false
+    export MASTERDNSVPN_STATE_DIR=$MOCK_CASE_DIR/no-agent-state
+    export MASTERDNSVPN_AGENT_SERVICE=mezd-masterdnsvpn-agent.service
 }
 
 make_archive() {
@@ -289,28 +371,36 @@ run_archive_rejections() {
 
 run_schema_ceiling() {
     setup_case schema-ceiling
-    make_archive "$MOCK_PAYLOAD" valid 6
+    make_archive "$MOCK_PAYLOAD" valid 7
     local rc=0
     "$ROOT_DIR/scripts/checkpoint-restore.sh" --yes "$MOCK_CASE_DIR/archive.gpg" \
         > "$MOCK_CASE_DIR/output.log" 2>&1 || rc=$?
-    [ "$rc" -ne 0 ] || fail "Restore accepted schema 6"
-    assert_contains "$MOCK_CASE_DIR/output.log" 'supported schema 5'
+    [ "$rc" -ne 0 ] || fail "Restore accepted schema 7"
+    assert_contains "$MOCK_CASE_DIR/output.log" 'supported schema 6'
     assert_not_contains "$MOCK_LOG" 'stop --timeout'
-    pass 'restore enforces the explicit schema 5 ceiling before stopping writers'
+    pass 'restore enforces the explicit schema 6 ceiling before stopping writers'
 }
 
 run_restore_health_success() {
     setup_case restore-health-success
-    make_archive "$MOCK_PAYLOAD" valid 5
+    make_archive "$MOCK_PAYLOAD" valid 6
     export MOCK_HEALTH_ATTEMPTS=2
     "$ROOT_DIR/scripts/checkpoint-restore.sh" --yes "$MOCK_CASE_DIR/archive.gpg" \
         > "$MOCK_CASE_DIR/output.log" 2>&1 \
-        || fail "Mocked restore with healthy services should succeed"
+        || fail "Mocked schema-6 restore with healthy services should succeed"
     assert_contains "$MOCK_CASE_DIR/output.log" 'required service health checks passed'
-    assert_contains "$MOCK_LOG" 'start 3x-ui'
-    assert_contains "$MOCK_LOG" 'start backend'
     assert_contains "$MOCK_LOG" 'production-restore'
-    pass 'restore reports success only after restarted services become healthy'
+    assert_events 'writers-stop
+dropdb
+createdb
+pg_restore
+sqlite-install
+sqlite-journal-remove
+sqlite-mode-0600
+writer-start-3x-ui
+writer-start-backend'
+    [ -f "$MOCK_CASE_DIR/restored-x-ui.db" ] || fail "SQLite payload was not installed"
+    pass 'schema-6 restore strictly orders dropdb, createdb, pg_restore, SQLite, WAL cleanup and permissions'
 }
 
 run_restore_health_failure() {
@@ -331,10 +421,100 @@ run_restore_health_failure() {
     pass 'restore health timeout records failure without recording success'
 }
 
+run_restore_data_failure() {
+    local failure=$1 forbidden_event=$2
+    setup_case "restore-failure-$failure"
+    make_archive "$MOCK_PAYLOAD" valid 6
+    export "MOCK_FAIL_$failure=1"
+    local rc=0
+    "$ROOT_DIR/scripts/checkpoint-restore.sh" --yes "$MOCK_CASE_DIR/archive.gpg" \
+        > "$MOCK_CASE_DIR/output.log" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || fail "Restore succeeded despite injected $failure failure"
+    assert_not_contains "$MOCK_LOG" "'success'"
+    assert_contains "$MOCK_LOG" 'stage=restore_data'
+    assert_not_contains "$MOCK_LOG" "EVENT writer-start"
+    if [ -n "$forbidden_event" ]; then
+        assert_not_contains "$MOCK_LOG" "EVENT $forbidden_event"
+    fi
+}
+
+run_restore_failure_injection() {
+    run_restore_data_failure DROPDB createdb
+    run_restore_data_failure CREATEDB pg_restore
+    run_restore_data_failure PG_RESTORE sqlite-install
+    run_restore_data_failure SQLITE_CP sqlite-journal-remove
+    run_restore_data_failure SQLITE_WAL sqlite-mode-0600
+    run_restore_data_failure SQLITE_CHMOD writer-start
+    pass 'restore failure injection stops the ordered pipeline and never restarts writers'
+}
+
+setup_masterdnsvpn_mock() {
+    export MASTERDNSVPN_RESTORE_ENABLED=true
+    export MASTERDNSVPN_AGENT_SCRIPT=$MOCK_CASE_DIR/agent.py
+    export MASTERDNSVPN_STATE_DIR=$MOCK_CASE_DIR/agent-state
+    export MOCK_AGENT_ACTIVE=1
+    mkdir -p "$MASTERDNSVPN_STATE_DIR"
+    cat > "$MASTERDNSVPN_AGENT_SCRIPT" <<'PY'
+import os
+import sys
+with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as log:
+    action = sys.argv[1]
+    log.write(f"EVENT agent-{action.split('-')[0]}\n")
+    if action == "prepare-restore" and os.environ.get("MOCK_FAIL_AGENT_PREPARE") == "1":
+        raise SystemExit(50)
+    if action == "finish-restore" and os.environ.get("MOCK_FAIL_AGENT_FINISH") == "1":
+        raise SystemExit(51)
+print('{}')
+PY
+}
+
+run_masterdnsvpn_restore_success() {
+    setup_case restore-masterdnsvpn-success
+    make_archive "$MOCK_PAYLOAD" valid 6
+    setup_masterdnsvpn_mock
+    "$ROOT_DIR/scripts/checkpoint-restore.sh" --yes "$MOCK_CASE_DIR/archive.gpg" \
+        > "$MOCK_CASE_DIR/output.log" 2>&1 \
+        || fail "Authoritative MasterDnsVPN restore should succeed"
+    assert_events 'writers-stop
+agent-stop
+agent-prepare
+dropdb
+createdb
+pg_restore
+sqlite-install
+sqlite-journal-remove
+sqlite-mode-0600
+agent-finish
+masterdnsvpn-counter-reset
+agent-start
+writer-start-3x-ui
+writer-start-backend'
+    pass 'MasterDnsVPN restore quiesces, collects, erases, resets baselines and only then restarts'
+}
+
+run_masterdnsvpn_restore_failure() {
+    setup_case restore-masterdnsvpn-failure
+    make_archive "$MOCK_PAYLOAD" valid 6
+    setup_masterdnsvpn_mock
+    export MOCK_FAIL_AGENT_FINISH=1
+    local rc=0
+    "$ROOT_DIR/scripts/checkpoint-restore.sh" --yes "$MOCK_CASE_DIR/archive.gpg" \
+        > "$MOCK_CASE_DIR/output.log" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || fail "Restore succeeded despite MasterDnsVPN finish failure"
+    assert_not_contains "$MOCK_LOG" 'EVENT masterdnsvpn-counter-reset'
+    assert_not_contains "$MOCK_LOG" 'EVENT agent-start'
+    assert_not_contains "$MOCK_LOG" 'EVENT writer-start'
+    assert_contains "$MOCK_CASE_DIR/output.log" 'remains quiesced with its restore tombstone'
+    pass 'MasterDnsVPN cleanup failure leaves host state quiesced and writers stopped'
+}
+
 run_create_success
 run_create_failure
 run_archive_rejections
 run_schema_ceiling
 run_restore_health_success
 run_restore_health_failure
+run_restore_failure_injection
+run_masterdnsvpn_restore_success
+run_masterdnsvpn_restore_failure
 printf '1..%d\n' "$TEST_COUNT"

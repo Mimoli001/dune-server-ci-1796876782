@@ -37,10 +37,14 @@ services:
       XRAY_USERNAME: ${XRAY_USERNAME:-CHANGE_ME_PANEL_USERNAME}
       XRAY_PASSWORD_FILE: /run/secrets/xray_password
       XRAY_INBOUND_ID: ${XRAY_INBOUND_ID:-1}
+      XRAY_VMESS_INBOUND_ID: ${XRAY_VMESS_INBOUND_ID:-0}
+      XRAY_TROJAN_INBOUND_ID: ${XRAY_TROJAN_INBOUND_ID:-0}
       XRAY_WEB_BASE_PATH: ${XRAY_WEB_BASE_PATH:-/}
       DIRECT_HOST: ${DIRECT_HOST:-go.mezd.ir}
       TUNNEL_UPSTREAM_HOST: ${TUNNEL_UPSTREAM_HOST:-t.go.mezd.ir}
       DEFAULT_WS_PATH: ${DEFAULT_WS_PATH:-/ws}
+      VMESS_WS_PATH: ${VMESS_WS_PATH:-/vmess}
+      TROJAN_WS_PATH: ${TROJAN_WS_PATH:-/trojan}
       SUBSCRIPTION_TTL_SECONDS: ${SUBSCRIPTION_TTL_SECONDS:-3600}
       TUNNEL_INGEST_SECRET_FILE: /run/secrets/tunnel_ingest_secret
       TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
@@ -48,6 +52,11 @@ services:
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       CHECKPOINT_TRIGGER_PATH: /tmp/checkpoint-now
       CHECKPOINT_TRIGGER_ENABLED: "false"
+      MASTERDNSVPN_ENABLED: ${MASTERDNSVPN_ENABLED:-false}
+      MASTERDNSVPN_DOMAIN: ${MASTERDNSVPN_DOMAIN:-d.mezd.ir}
+      MASTERDNSVPN_PUBLIC_IP: ${MASTERDNSVPN_PUBLIC_IP:-}
+      MASTERDNSVPN_AGENT_URL: ${MASTERDNSVPN_AGENT_URL:-}
+      MASTERDNSVPN_AGENT_SECRET_FILE: /run/secrets/masterdnsvpn_agent_secret
       AI_ASSISTANT_ENABLED: ${AI_ASSISTANT_ENABLED:-false}
       AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-90}
       AI_WORKDIR: /app/ai-sandbox
@@ -72,6 +81,10 @@ services:
         gid: "1000"
         mode: 0440
       - source: tunnel_ingest_secret
+        uid: "1000"
+        gid: "1000"
+        mode: 0440
+      - source: masterdnsvpn_agent_secret
         uid: "1000"
         gid: "1000"
         mode: 0440
@@ -136,7 +149,7 @@ services:
     mem_limit: 1g
     cpus: 1.0
     pids_limit: 100
-    image: postgres:16.6-alpine
+    image: postgres:16.6-alpine@sha256:1d04b9ba1d4996401f2552b51beda8187f175c0645c091e4781134fc9c9a3eef
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-mezd}
@@ -195,7 +208,7 @@ services:
     mem_limit: 256m
     cpus: 0.5
     pids_limit: 50
-    image: caddy:2.8.4-alpine
+    image: caddy:2.8.4-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17
     restart: unless-stopped
     depends_on:
       frontend:
@@ -207,6 +220,10 @@ services:
       DIRECT_HOST: ${DIRECT_HOST:-go.mezd.ir}
       TUNNEL_UPSTREAM_HOST: ${TUNNEL_UPSTREAM_HOST:-t.go.mezd.ir}
       XRAY_INTERNAL_PORT: ${XRAY_INTERNAL_PORT:-8443}
+      XRAY_VMESS_INTERNAL_PORT: ${XRAY_VMESS_INTERNAL_PORT:-8444}
+      XRAY_TROJAN_INTERNAL_PORT: ${XRAY_TROJAN_INTERNAL_PORT:-8445}
+      VMESS_WS_PATH: ${VMESS_WS_PATH:-/vmess}
+      TROJAN_WS_PATH: ${TROJAN_WS_PATH:-/trojan}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -264,6 +281,8 @@ secrets:
     file: ./secrets/xray_password
   tunnel_ingest_secret:
     file: ./secrets/tunnel_ingest_secret
+  masterdnsvpn_agent_secret:
+    file: ./secrets/masterdnsvpn_agent_secret
   telegram_webhook_secret:
     file: ./secrets/telegram_webhook_secret
   telegram_bot_token:

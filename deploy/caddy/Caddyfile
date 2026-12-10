@@ -43,9 +43,26 @@ http://:8080 {
 	@tunnel_health path /.well-known/mezd-tunnel-health
 	respond @tunnel_health "ok\n" 200
 
-	reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
-		header_up Host {host}
-		header_up X-Forwarded-Proto https
+	@vmess path {$VMESS_WS_PATH:/vmess}
+	handle @vmess {
+		reverse_proxy 3x-ui:{$XRAY_VMESS_INTERNAL_PORT:8444} {
+			header_up Host {host}
+			header_up X-Forwarded-Proto https
+		}
+	}
+	@trojan path {$TROJAN_WS_PATH:/trojan}
+	handle @trojan {
+		reverse_proxy 3x-ui:{$XRAY_TROJAN_INTERNAL_PORT:8445} {
+			header_up Host {host}
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle {
+		reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
+			header_up Host {host}
+			header_up X-Forwarded-Proto https
+		}
 	}
 }
 
@@ -53,8 +70,25 @@ http://:8080 {
 	@tunnel_health path /.well-known/mezd-tunnel-health
 	respond @tunnel_health "mezd-tunnel-upstream-ok\n" 200
 
-	reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
-		header_up Host {host}
-		header_up X-Forwarded-Proto https
+	@vmess path {$VMESS_WS_PATH:/vmess}
+	handle @vmess {
+		reverse_proxy 3x-ui:{$XRAY_VMESS_INTERNAL_PORT:8444} {
+			header_up Host {host}
+			header_up X-Forwarded-Proto https
+		}
+	}
+	@trojan path {$TROJAN_WS_PATH:/trojan}
+	handle @trojan {
+		reverse_proxy 3x-ui:{$XRAY_TROJAN_INTERNAL_PORT:8445} {
+			header_up Host {host}
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle {
+		reverse_proxy 3x-ui:{$XRAY_INTERNAL_PORT:8443} {
+			header_up Host {host}
+			header_up X-Forwarded-Proto https
+		}
 	}
 }

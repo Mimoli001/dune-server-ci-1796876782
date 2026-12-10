@@ -62,6 +62,7 @@ jobs:
       CLAUDE_CODE_VERSION: ${{ vars.CLAUDE_CODE_VERSION }}
       CODEX_VERSION: ${{ vars.CODEX_VERSION }}
       QODER_VERSION: ${{ vars.QODER_VERSION }}
+      CLOUDFLARED_VERSION: "2026.11.2"
       DESKTOP_IMAGE: ${{ vars.DESKTOP_IMAGE }}
       DESKTOP_FRAMERATE: ${{ vars.DESKTOP_FRAMERATE }}
       DESKTOP_VIDEO_BITRATE: ${{ vars.DESKTOP_VIDEO_BITRATE }}
@@ -85,6 +86,19 @@ jobs:
         run: |
           [ -n "$STATE_PASSPHRASE" ] || { echo "::error::STATE_PASSPHRASE secret is required"; exit 1; }
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Verify any pre-existing cloudflared binary
+        run: |
+          # terminal.sh installs a release with a pinned SHA-256 when the binary
+          # is absent. A runner-provided binary bypasses that download check, so
+          # accept it only when its identity matches that same pinned release.
+          if command -v cloudflared >/dev/null 2>&1; then
+            version_output=$(cloudflared --version 2>&1) || { echo "::error::cloudflared --version failed"; exit 1; }
+            grep -Fq "$CLOUDFLARED_VERSION" <<< "$version_output" || {
+              echo "::error::pre-existing cloudflared must be verified release $CLOUDFLARED_VERSION; remove it so terminal.sh can install the checksum-pinned binary"
+              exit 1
+            }
+          fi
 
       - name: Free disk space only if needed, then pull container images in the background
         run: |

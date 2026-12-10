@@ -25,6 +25,10 @@ pub enum AppError {
     RateLimited { retry_after_seconds: u64 },
     #[error("upstream service error: {0}")]
     Upstream(String),
+    /// Raw third-party text retained only for compatibility matching. It is
+    /// never returned to clients or included in administrator diagnostics.
+    #[error("upstream service returned private diagnostic text")]
+    UpstreamPrivate(String),
     #[error("feature is disabled")]
     Disabled,
     #[error("operation failed: {0}")]
@@ -43,7 +47,7 @@ impl AppError {
             Self::BadRequest(_) => "bad_request",
             Self::Conflict(_) => "conflict",
             Self::RateLimited { .. } => "rate_limited",
-            Self::Upstream(_) => "upstream_error",
+            Self::Upstream(_) | Self::UpstreamPrivate(_) => "upstream_error",
             Self::Disabled => "feature_disabled",
         }
     }
@@ -57,8 +61,31 @@ impl AppError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Upstream(_) | Self::UpstreamPrivate(_) => StatusCode::BAD_GATEWAY,
             Self::Disabled => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// Administrators may receive a bounded diagnostic, but never raw provider
+    /// output that resembles credentials. Public API callers receive the
+    /// generic upstream message above.
+    pub fn admin_diagnostic(&self) -> String {
+        match self {
+            Self::Upstream(message) if crate::ai::contains_sensitive_material(message) => {
+                "upstream request failed; sensitive diagnostic details were suppressed".into()
+            }
+            Self::UpstreamPrivate(_) => {
+                "upstream request failed; third-party diagnostic details were suppressed".into()
+            }
+            Self::Upstream(message) => {
+                let sanitized = message
+                    .chars()
+                    .map(|character| if character.is_control() { ' ' } else { character })
+                    .take(300)
+                    .collect::<String>();
+                format!("upstream request failed: {}", sanitized.trim())
+            }
+            _ => self.public_message(),
         }
     }
 
@@ -68,7 +95,8 @@ impl AppError {
             Self::Unauthorized => "Authentication is required".to_owned(),
             Self::Forbidden => "You do not have permission to perform this action".to_owned(),
             Self::NotFound => "The requested resource was not found".to_owned(),
-            Self::BadRequest(message) | Self::Conflict(message) | Self::Upstream(message) => message.clone(),
+            Self::BadRequest(message) | Self::Conflict(message) => message.clone(),
+            Self::Upstream(_) | Self::UpstreamPrivate(_) => "An upstream service is temporarily unavailable".to_owned(),
             Self::RateLimited { .. } => "Too many attempts. Please try again later".to_owned(),
             Self::Disabled => "This feature is currently disabled".to_owned(),
         }
@@ -79,7 +107,8 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
         if status.is_server_error() {
-            tracing::error!(error = %self, code = self.code(), "request failed");
+            let diagnostic = self.admin_diagnostic();
+            tracing::error!(error = %diagnostic, code = self.code(), "request failed");
         }
         let retry_after = match self {
             Self::RateLimited { retry_after_seconds } => Some(retry_after_seconds),
@@ -98,5 +127,32 @@ impl IntoResponse for AppError {
             }
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_details_are_private_and_admin_diagnostics_are_sanitized() {
+        let secret = "AbcdEFGH_ijklMNOP-1234567890qrstUVWXYZ12345";
+        let error = AppError::Upstream(format!("provider rejected session {secret}"));
+        assert_eq!(error.public_message(), "An upstream service is temporarily unavailable");
+        assert!(!error.admin_diagnostic().contains(secret));
+        assert!(error.admin_diagnostic().contains("suppressed"));
+
+        let private = AppError::UpstreamPrivate("provider echoed an unknown credential".into());
+        assert_eq!(
+            private.public_message(),
+            "An upstream service is temporarily unavailable"
+        );
+        assert!(!private.admin_diagnostic().contains("unknown credential"));
+
+        let ordinary = AppError::Upstream("3x-ui returned HTTP 503\nretry later".into());
+        assert_eq!(
+            ordinary.admin_diagnostic(),
+            "upstream request failed: 3x-ui returned HTTP 503 retry later"
+        );
     }
 }

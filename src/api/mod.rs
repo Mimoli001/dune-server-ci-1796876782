@@ -47,6 +47,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/auth/login", post(auth::login))
+        .route("/app/auth/login", post(auth::app_login))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/me", get(auth::me))
@@ -54,6 +55,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/me/configs", get(user::configs))
         .route("/me/domains", get(user::domains))
         .route("/me/language", post(user::language))
+        .route("/me/sessions", get(user::sessions))
+        .route("/me/sessions/revoke-others", post(user::revoke_other_sessions))
+        .route("/me/sessions/{id}", axum::routing::delete(user::revoke_session))
         .route("/me/telegram/info", get(telegram::info))
         .route("/me/telegram/link", post(telegram::link))
         .route("/me/telegram/unlink", post(telegram::unlink))
@@ -94,6 +98,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(SetResponseHeaderLayer::if_not_present(
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
         ))
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http().make_span_with(|request: &Request<Body>| {

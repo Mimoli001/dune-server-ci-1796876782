@@ -27,12 +27,13 @@ export default function OverviewPage() {
   const expiresAt = summary?.expires_at ?? user.expires_at;
   const percent = clampPercent(used, quota);
   const expiryTime = expiresAt ? new Date(expiresAt).getTime() : null;
-  const millisecondsLeft = expiryTime ? Math.max(0, expiryTime - now) : null;
+  const invalidExpiry = expiryTime !== null && !Number.isFinite(expiryTime);
+  const millisecondsLeft = expiryTime === null || invalidExpiry ? null : Math.max(0, expiryTime - now);
   const daysLeft = millisecondsLeft === null ? null : Math.ceil(millisecondsLeft / 86_400_000);
-  const expired = millisecondsLeft === 0;
+  const expired = !invalidExpiry && millisecondsLeft === 0;
   const exhausted = quota > 0 && used >= quota;
   const serviceStatus = !user.enabled ? 'disabled' : expired ? 'expired' : exhausted ? 'exhausted' : 'active';
-  const timeLabel = millisecondsLeft === null ? t('overview.unlimited') : expired
+  const timeLabel = invalidExpiry ? t('common.unknown') : millisecondsLeft === null ? t('overview.unlimited') : expired
     ? t('overview.expired') : daysLeft && daysLeft >= 2
       ? t('overview.days', { count: formatNumber(daysLeft, language) })
       : t('overview.hours', { count: formatNumber(Math.max(1, Math.ceil((millisecondsLeft || 0) / 3_600_000)), language) });
@@ -53,7 +54,9 @@ export default function OverviewPage() {
             <Card className="total-usage-card"><span className="stat-icon blue"><Icon name="activity"/></span><div><p>{t('overview.totalUsed')}</p><strong>{formatBytes(used, language)}</strong><span>{quota > 0 ? t('overview.used', { percent: formatNumber(Math.round(percent), language) }) : t('overview.unlimitedData')}</span></div></Card>
           </div>
         </div>
-        {domains.error && <Notice tone="warning">{t('overview.domainError')} <Button variant="secondary" size="sm" onClick={domains.reload}>{t('common.retry')}</Button></Notice>}
+        {domains.error && <Notice tone="warning">{t('overview.domainError')} <Button variant="secondary" size="sm" onClick={domains.reload} disabled={domains.loading}>{t('common.retry')}</Button></Notice>}
+        {domains.loading && !domains.data && <Card><LoadingBlock rows={3}/></Card>}
+        {domains.data && domains.data.length === 0 && <Card><EmptyState icon="activity" title={t('overview.topSites')} text={t('overview.noDomains')}/></Card>}
         {domains.data && domains.data.length > 0 && <Card className="domain-card"><div className="card-header"><div><h2>{t('overview.topSites')}</h2><p>{t('overview.domainNote')}</p></div></div><div className="domain-list">{domains.data.slice(0, 8).map((item) => <div className="domain-row" key={item.domain}><span className="domain-rank">#{item.rank}</span><strong dir="ltr">{item.domain}</strong><div className="domain-bar"><span style={{ width: `${Math.max(4, item.connections / domains.data![0].connections * 100)}%` }}/></div><span>{formatNumber(item.connections, language)} {t('overview.connections')}</span></div>)}</div></Card>}
       </>}
     </div>

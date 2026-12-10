@@ -37,6 +37,9 @@ const paths: Record<string, ReactNode> = {
   telegram: <><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></>,
   info: <><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></>,
   tunnel: <><path d="M3 21V11a9 9 0 0 1 18 0v10M7 21V11a5 5 0 0 1 10 0v10M2 21h20"/></>,
+  sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"/></>,
+  moon: <path d="M20.9 13.1A9 9 0 0 1 10.9 3.1 9 9 0 1 0 20.9 13.1Z"/>,
+  monitor: <><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></>,
 };
 
 export type IconName = keyof typeof paths;
@@ -57,12 +60,12 @@ export function Icon({ name, size = 20, ...props }: IconProps) {
 export function Brand({ compact = false }: { compact?: boolean }) {
   return (
     <div className="brand" aria-label="Mezd Panel">
-      <svg className="brand-mark" width="38" height="38" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-        <rect width="48" height="48" rx="14" fill="currentColor" fillOpacity=".08"/>
-        <path d="M11 31V17l13 10 13-10v14" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"/>
-        <circle cx="37" cy="12" r="4" fill="#8f9fff"/>
+      <svg className="brand-mark" width="38" height="38" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="2.8" fill="currentColor"/>
+        <circle cx="12" cy="12" r="7.5" stroke="currentColor" strokeWidth="1.35" strokeDasharray="3 3"/>
+        <circle cx="18.7" cy="8.2" r="1.25" fill="currentColor"/>
       </svg>
-      {!compact && <span className="brand-word">mezd<span>panel</span></span>}
+      {!compact && <span className="brand-word">Mezd <span>Panel</span></span>}
     </div>
   );
 }

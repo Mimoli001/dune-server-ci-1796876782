@@ -4,6 +4,8 @@ import { createPortal } from 'react-dom';
 import { useLanguage } from '../context/LanguageContext';
 import { ApiError } from '../lib/api';
 import { errorMessage } from '../lib/format';
+import { focusableElements, makeInert, restoreFocus, trapTabKey } from '../lib/focus';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { Icon } from './Icon';
 import type { IconName } from './Icon';
 
@@ -38,6 +40,7 @@ export function Card({ children, className = '', ...props }: HTMLAttributes<HTML
 }
 
 export function PageHeader({ eyebrow, title, subtitle, actions }: { eyebrow: string; title: string; subtitle?: string; actions?: ReactNode }) {
+  useDocumentTitle(title);
   return (
     <header className="page-header">
       <div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1>{subtitle && <p className="page-subtitle">{subtitle}</p>}</div>
@@ -118,7 +121,7 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
   if (error instanceof ApiError && error.unavailable) {
     return <EmptyState icon="server" title={t('common.unavailable')} text={t('common.unavailableText')}/>;
   }
-  return <EmptyState icon="alert" title={t('common.errorTitle')} text={errorMessage(error)} action={onRetry && <Button variant="secondary" icon="refresh" onClick={onRetry}>{t('common.retry')}</Button>}/>;
+  return <EmptyState icon="alert" title={t('common.errorTitle')} text={errorMessage(error, t)} action={onRetry && <Button variant="secondary" icon="refresh" onClick={onRetry}>{t('common.retry')}</Button>}/>;
 }
 
 export function ProgressBar({ value, label, tone }: { value: number; label?: string; tone?: 'danger' | 'warning' }) {
@@ -128,32 +131,72 @@ export function ProgressBar({ value, label, tone }: { value: number; label?: str
 
 export function CopyButton({ value, label }: { value: string; label?: string }) {
   const { t } = useLanguage();
-  const [copied, setCopied] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const copy = async () => {
-    setFailed(false);
-    try {
-      await navigator.clipboard.writeText(value);
-    } catch {
-      try {
-        const element = document.createElement('textarea');
-        element.value = value;
-        element.style.position = 'fixed';
-        element.style.opacity = '0';
-        document.body.appendChild(element);
-        element.select();
-        const success = document.execCommand('copy');
-        element.remove();
-        if (!success) throw new Error('copy failed');
-      } catch {
-        setFailed(true);
-        return;
-      }
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+  const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const timer = useRef<number | undefined>(undefined);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (timer.current !== undefined) window.clearTimeout(timer.current);
+    };
+  }, []);
+  useEffect(() => {
+    setStatus('idle');
+    if (timer.current !== undefined) window.clearTimeout(timer.current);
+  }, [value]);
+
+  const resetLater = () => {
+    if (timer.current !== undefined) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      if (mounted.current) setStatus('idle');
+    }, 1800);
   };
-  return <Button type="button" variant={copied ? 'secondary' : 'primary'} size="sm" icon={copied ? 'check' : 'copy'} onClick={copy} aria-live="polite">{failed ? t('common.copyFailed') : copied ? t('common.copied') : label || t('common.copy')}</Button>;
+  const copy = async () => {
+    setStatus('idle');
+    try {
+      try {
+        await navigator.clipboard.writeText(value);
+      } catch {
+        const element = document.createElement('textarea');
+        try {
+          element.value = value;
+          element.style.position = 'fixed';
+          element.style.opacity = '0';
+          element.setAttribute('aria-hidden', 'true');
+          document.body.appendChild(element);
+          element.select();
+          if (!document.execCommand('copy')) throw new Error('copy failed');
+        } finally {
+          element.remove();
+        }
+      }
+      if (mounted.current) setStatus('copied');
+    } catch {
+      if (mounted.current) setStatus('failed');
+    } finally {
+      if (mounted.current) resetLater();
+    }
+  };
+  return <Button type="button" variant={status === 'copied' ? 'secondary' : 'primary'} size="sm" icon={status === 'copied' ? 'check' : 'copy'} onClick={copy} aria-live="polite">{status === 'failed' ? t('common.copyFailed') : status === 'copied' ? t('common.copied') : label || t('common.copy')}</Button>;
+}
+
+let bodyLockUsers = 0;
+let previousBodyOverflow = '';
+function lockBody() {
+  if (bodyLockUsers === 0) {
+    previousBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  }
+  bodyLockUsers += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    bodyLockUsers = Math.max(0, bodyLockUsers - 1);
+    if (bodyLockUsers === 0) document.body.style.overflow = previousBodyOverflow;
+  };
 }
 
 export function Modal({ title, description, children, footer, onClose, wide = false }: {
@@ -167,29 +210,39 @@ export function Modal({ title, description, children, footer, onClose, wide = fa
 
   useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const focusable = dialogRef.current?.querySelector<HTMLElement>('.modal-body input, .modal-body select, .modal-body textarea')
-      || dialogRef.current?.querySelector<HTMLElement>('button');
-    focusable?.focus();
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const unlockBody = lockBody();
+    const background = Array.from(document.body.children).filter((element): element is HTMLElement => (
+      element instanceof HTMLElement && element.tagName !== 'SCRIPT' && !element.contains(dialog)
+    ));
+    const releaseBackground = background.map(makeInert);
+    const bodyControls = dialog.querySelector<HTMLElement>('.modal-body');
+    const initial = (bodyControls ? focusableElements(bodyControls).find((element) => element.matches('input:not([type="hidden"]), select, textarea')) : undefined)
+      || focusableElements(dialog)[0]
+      || dialog;
+    initial.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onCloseRef.current();
-      if (event.key !== 'Tab' || !dialogRef.current) return;
-      const elements = Array.from(dialogRef.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]'));
-      if (!elements.length) return;
-      const first = elements[0];
-      const last = elements[elements.length - 1];
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      trapTabKey(event, dialog);
     };
     document.addEventListener('keydown', onKeyDown);
-    return () => { document.body.style.overflow = overflow; document.removeEventListener('keydown', onKeyDown); previous?.focus(); };
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      releaseBackground.forEach((release) => release());
+      unlockBody();
+      restoreFocus(previous, document.getElementById('main-content'));
+    };
   }, []);
 
   return createPortal(
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div ref={dialogRef} className={`modal ${wide ? 'modal-wide' : ''}`} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined}>
+      <div ref={dialogRef} className={`modal ${wide ? 'modal-wide' : ''}`} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} tabIndex={-1}>
         <div className="modal-header"><div><h2 id={titleId}>{title}</h2>{description && <p id={descriptionId}>{description}</p>}</div><IconButton icon="x" label={t('common.close')} onClick={onClose}/></div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-footer">{footer}</div>}
